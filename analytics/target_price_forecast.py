@@ -229,6 +229,60 @@ def _ai_forecast_interval(
         }
 
 
+def _backtest_interval(
+    clean: pd.DataFrame,
+    close_col: str,
+    horizon_steps: int,
+    min_history: int = 45,
+) -> Optional[Dict]:
+    """Validate the model's recent completed forecast for a single horizon."""
+    if len(clean) < horizon_steps + min_history + 1:
+        return None
+
+    features = _feature_frame(clean, close_col)
+    close = clean[close_col].astype(float)
+    target_return = close.shift(-horizon_steps) / close - 1.0
+    backtest_pos = len(features) - horizon_steps - 1
+    if backtest_pos < min_history or backtest_pos < 0:
+        return None
+
+    train_x = features.iloc[:backtest_pos].copy()
+    train_y = target_return.iloc[:backtest_pos].copy()
+    valid_mask = train_x.notna().all(axis=1) & train_y.notna()
+    train_x = train_x[valid_mask]
+    train_y = train_y[valid_mask]
+    if len(train_x) < min_history:
+        return None
+
+    scaler = StandardScaler()
+    x_train_scaled = scaler.fit_transform(train_x)
+    latest = features.iloc[[backtest_pos]].fillna(train_x.median())
+    latest_scaled = scaler.transform(latest)
+
+    model = RandomForestRegressor(
+        n_estimators=160,
+        max_depth=8,
+        min_samples_leaf=4,
+        random_state=42,
+    )
+    model.fit(x_train_scaled, train_y)
+
+    pred_return = float(model.predict(latest_scaled)[0])
+    actual_return = _safe_float(target_return.iloc[backtest_pos])
+    direction_correct = (
+        (pred_return >= 0 and actual_return >= 0) or
+        (pred_return < 0 and actual_return < 0)
+    )
+
+    return {
+        "predicted_return": pred_return,
+        "actual_return": actual_return,
+        "error": actual_return - pred_return,
+        "abs_error": abs(actual_return - pred_return),
+        "direction_correct": direction_correct,
+    }
+
+
 def build_target_price_forecast(
     data: pd.DataFrame,
     current_price: float,
@@ -271,6 +325,26 @@ def build_target_price_forecast(
         pattern = detect_candlestick_patterns(clean, close_col)
         support_resistance = calculate_support_resistance(clean, close_col)
 
+        backtest_results = []
+        for _, minutes in intervals:
+            horizon_steps = max(1, round(minutes / 5))
+            backtest = _backtest_interval(clean, close_col, horizon_steps)
+            if backtest is not None:
+                backtest_results.append(backtest)
+
+        average_direction_accuracy = (
+            float(np.mean([1.0 if item["direction_correct"] else 0.0 for item in backtest_results]))
+            if backtest_results else 0.0
+        )
+        average_abs_error = (
+            float(np.mean([item["abs_error"] for item in backtest_results]))
+            if backtest_results else 0.0
+        )
+        bias_adjustment = (
+            float(np.mean([item["error"] for item in backtest_results])) * 0.35
+            if backtest_results else 0.0
+        )
+
         if volume_col and volume_col in clean.columns:
             volume = detect_volume_anomaly(clean[volume_col].fillna(0), window=20)
         else:
@@ -305,6 +379,7 @@ def build_target_price_forecast(
             fallback_price = model_base_price * (1.0 + base_drift * max(minutes / 15.0, 1.0))
             ai_result = _ai_forecast_interval(clean, close_col, horizon_steps, fallback_price)
             expected_price = _safe_float(ai_result.get("price"), fallback_price)
+            expected_price = float(expected_price * (1.0 + bias_adjustment))
 
             expected_change_pct = (
                 ((expected_price - model_base_price) / model_base_price) * 100.0
@@ -348,6 +423,13 @@ def build_target_price_forecast(
             "volume": volume,
             "open_interest": oi_result,
             "sentiment": sentiment_data or {},
+            "validation": {
+                "average_direction_accuracy": float(average_direction_accuracy),
+                "average_abs_error": float(average_abs_error),
+                "bias_adjustment": float(bias_adjustment),
+                "tested_intervals": len(backtest_results),
+                "intervals": backtest_results,
+            },
         }
 
     except Exception as exc:

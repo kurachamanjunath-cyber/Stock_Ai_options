@@ -205,9 +205,13 @@ with st.sidebar:
     st.markdown("---")
     
     # Asset category selector
-    category = st.selectbox("📂 Select Asset Category", list(ASSETS.keys()))
-    asset_name = st.selectbox("🎯 Select Asset", list(ASSETS[category].keys()), 
-                              format_func=lambda x: ASSETS[category][x][0])
+    category = st.selectbox("📂 Select Asset Category", list(ASSETS.keys()), key="asset_category")
+    asset_name = st.selectbox(
+        "🎯 Select Asset",
+        list(ASSETS[category].keys()),
+        format_func=lambda x: ASSETS[category][x][0],
+        key="selected_asset",
+    )
     
     display_name, currency, yf_ticker = ASSETS[category][asset_name]
     
@@ -223,7 +227,8 @@ with st.sidebar:
     target_forecast_refresh = st.toggle(
         "🎯 Refresh target forecasts every 1s",
         value=True,
-        help="Refreshes the separate target-price forecast tab every second for all commodities."
+        help="Refreshes the separate target-price forecast tab every second for all commodities.",
+        key="refresh_target_forecast",
     )
     
     if asset_name.startswith("MCX"):
@@ -262,13 +267,9 @@ with st.sidebar:
     st.markdown("---")
     st.subheader("⚡ Options Parameters")
     default_strike_interval = get_default_strike_interval(asset_name)
-    strike_interval = st.number_input(
-        "Strike Interval",
-        value=float(default_strike_interval),
-        step=float(get_strike_input_step(default_strike_interval)),
-        min_value=0.01,
-        format="%.2f",
-        key=f"strike_interval_{asset_name}",
+    strike_interval = default_strike_interval
+    st.markdown(
+        f"Strike interval is fixed for the selected asset at {default_strike_interval} and is used internally for option level estimates."
     )
     
     # Fixed for intraday trading
@@ -277,11 +278,7 @@ with st.sidebar:
     # Start WebSocket live streaming for selected instrument
     _initialize_ws_client(asset_name, yf_ticker)
 
-    if mcx_live_refresh or nse_live_refresh or global_live_refresh:
-        st.markdown(
-            '<script>setTimeout(() => { window.location.reload(); }, 1000);</script>',
-            unsafe_allow_html=True,
-        )
+    # Live refresh is handled through Streamlit reruns and refresh fragments.
 
 # ============ DATA FETCHING & PROCESSING ============
 
@@ -1256,16 +1253,33 @@ with tab6:
 
 # ============ TAB 7: TARGET PRICE FORECAST ============
 
-def render_target_price_forecast():
-    """Render target-price forecasts inside a Streamlit fragment."""
+def render_target_price_forecast(asset_keys=None):
+    """Render target-price forecasts for the selected instrument(s)."""
+    if asset_keys is None:
+        asset_keys = [asset_name]
+
     forecast_rows = []
     status_rows = []
 
-    st.info(
-        "🎯 Forecasts use a combined AI model that ingests historical candles, live market prices, and live news sentiment to generate target price expectations."
-    )
+    if len(asset_keys) > 1:
+        st.info(
+            "🎯 Forecasts use a combined AI model that ingests historical candles, live market prices, and live news sentiment to generate target price expectations for the selected instruments."
+        )
+    else:
+        current_label = TARGET_FORECAST_ASSETS.get(asset_keys[0], (asset_keys[0], currency, yf_ticker))[0]
+        st.info(
+            f"🎯 Forecasts use a combined AI model that ingests historical candles, live market prices, and live news sentiment to generate a quick target price forecast for {current_label}."
+        )
 
-    for asset_key, (asset_label, asset_currency, asset_yf_ticker) in TARGET_FORECAST_ASSETS.items():
+    for asset_key in asset_keys:
+        if asset_key not in TARGET_FORECAST_ASSETS:
+            status_rows.append({
+                "Instrument": asset_key,
+                "Status": "Asset not configured for forecast",
+            })
+            continue
+
+        asset_label, asset_currency, asset_yf_ticker = TARGET_FORECAST_ASSETS[asset_key]
         forecast_history = fetch_forecast_history(asset_yf_ticker, asset_key)
         if forecast_history.empty:
             status_rows.append({
@@ -1333,6 +1347,7 @@ def render_target_price_forecast():
             "Model Base": format_forecast_price(model_base_price, forecast_currency),
             "Bias": forecast_result.get("signal", "NEUTRAL"),
             "Confidence": f"{forecast_result.get('confidence', 0):.0f}%",
+            "Validation": f"{forecast_result.get('validation', {}).get('average_direction_accuracy', 0.0) * 100:.0f}%",
             "AI Model": forecast_result.get("model", "AI ensemble"),
             "Price Scale": "MCX INR" if asset_key.startswith("MCX") and price_scale_factor != 1.0 else forecast_currency,
             "Pattern": forecast_result.get("pattern", {}).get("current_pattern", "NO_PATTERN"),
@@ -1352,7 +1367,8 @@ def render_target_price_forecast():
         forecast_rows.append(summary_row)
 
     if forecast_rows:
-        st.subheader("All Instruments Forecast Grid")
+        grid_title = "All Instruments Forecast Grid" if len(asset_keys) > 1 else f"Forecast for {TARGET_FORECAST_ASSETS[asset_keys[0]][0]}"
+        st.subheader(grid_title)
         interval_columns = [f"{label} Forecast" for label, _ in FORECAST_INTERVALS]
         base_columns = [
             "Instrument",
@@ -1361,6 +1377,7 @@ def render_target_price_forecast():
             *interval_columns,
             "Bias",
             "Confidence",
+            "Validation",
             "AI Model",
             "Price Scale",
             "Pattern",
@@ -1379,15 +1396,15 @@ def render_target_price_forecast():
 
     st.info(
         "Forecast columns are generated by a local AI ensemble trained on each instrument's candle history "
-        "(Random Forest, Extra Trees, Gradient Boosting, Ridge, and ElasticNet). MCX commodity forecasts are shown on the "
+        "(Random Forest, Extra Trees, Gradient Boosting, Ridge, and ElasticNet). The model also validates recent completed interval forecasts "
+        "and uses that backtest feedback to calibrate future predictions. MCX commodity forecasts are shown on the "
         "official MCX rupee contract scale; the model still predicts from candle movement rather than copying the live price."
     )
 
 
-@st.fragment(run_every="1s")
-def render_live_target_price_forecast():
-    """Refresh only the target forecast section in the background."""
-    render_target_price_forecast()
+def render_live_target_price_forecast(asset_keys=None):
+    """Refresh only the target forecast section when requested."""
+    render_target_price_forecast(asset_keys=asset_keys)
 
 
 with tab7:
@@ -1397,10 +1414,18 @@ with tab7:
         "Live price is shown beside the model base price for comparison."
     )
 
+    show_all_forecasts = st.checkbox(
+        "Show all instrument forecasts",
+        value=False,
+        help="Enable the full forecast grid for all configured instruments. Disable for a faster load focused on the selected asset.",
+        key="show_all_forecasts",
+    )
+    selected_forecast_assets = list(TARGET_FORECAST_ASSETS.keys()) if show_all_forecasts else [asset_name]
+
     if target_forecast_refresh:
-        render_live_target_price_forecast()
+        render_live_target_price_forecast(asset_keys=selected_forecast_assets)
     else:
-        render_target_price_forecast()
+        render_target_price_forecast(asset_keys=selected_forecast_assets)
 
 st.markdown("---")
 st.markdown("*⚠️ **DISCLAIMER**: This is an educational tool for analysis. Not financial advice. Always consult a professional advisor before trading. Past performance doesn't guarantee future results.*")
