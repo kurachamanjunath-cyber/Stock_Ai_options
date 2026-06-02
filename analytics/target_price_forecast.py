@@ -238,6 +238,7 @@ def _ai_forecast_interval(
         pred_return = float(
             np.average(preds, weights=weights) if sum(weights) > 0 else np.median(preds)
         )
+        pred_return = _clip(pred_return, -0.28, 0.28)
         dispersion = float(np.std(preds))
         validation_score = float(np.mean(scores)) if scores else 0.45
         confidence = _clip(
@@ -246,6 +247,8 @@ def _ai_forecast_interval(
             100.0,
         )
         price = float(fallback_price * (1.0 + pred_return))
+        if price <= 0:
+            price = float(max(fallback_price * 0.25, 0.01))
 
         return {
             "status": "SUCCESS",
@@ -336,6 +339,7 @@ def _evaluate_completed_forecast(
     if forecast_history.empty or len(forecast_history) < 30:
         return None
 
+    forecast_time = forecast_history.index[-1] if hasattr(forecast_history.index, '__len__') else None
     model_base_price = _latest(forecast_history[close_col])
     if model_base_price <= 0:
         return None
@@ -357,6 +361,7 @@ def _evaluate_completed_forecast(
         met = abs(actual_price - predicted_price) <= max(0.001, model_base_price * 0.002)
 
     return {
+        "Forecasted At": forecast_time.strftime('%Y-%m-%d %H:%M:%S') if forecast_time is not None else "UNKNOWN",
         "Interval": f"{horizon_steps * 5} mins" if horizon_steps < 12 else f"{horizon_steps // 12} hr",
         "Forecast Price": float(predicted_price),
         "Actual Price": float(actual_price),
@@ -376,6 +381,7 @@ def build_target_price_forecast(
     volume_col: Optional[str] = "Volume",
     sentiment_data: Optional[Dict] = None,
     intervals: Iterable[Tuple[str, int]] = FORECAST_INTERVALS,
+    external_bias: float = 0.0,
 ) -> Dict:
     """
     Forecast target prices for fixed intraday intervals.
@@ -405,9 +411,7 @@ def build_target_price_forecast(
         model_base_price = _latest(clean[close_col])
         current_price = _safe_float(current_price, model_base_price)
         if model_base_price > 0 and current_price > 0:
-            live_price_diff = abs(current_price - model_base_price) / model_base_price
-            if live_price_diff > 0.0005:
-                model_base_price = current_price
+            model_base_price = current_price
         pattern = detect_candlestick_patterns(clean, close_col)
         support_resistance = calculate_support_resistance(clean, close_col)
 
@@ -430,6 +434,7 @@ def build_target_price_forecast(
             float(np.mean([item["error"] for item in backtest_results])) * 0.35
             if backtest_results else 0.0
         )
+        bias_adjustment = _clip(bias_adjustment, -0.08, 0.08)
 
         support_bias = _support_resistance_bias(support_resistance, model_base_price)
 
@@ -467,13 +472,18 @@ def build_target_price_forecast(
             fallback_price = model_base_price * (1.0 + (base_drift + support_bias) * max(minutes / 15.0, 1.0))
             ai_result = _ai_forecast_interval(clean, close_col, horizon_steps, fallback_price)
             expected_price = _safe_float(ai_result.get("price"), fallback_price)
-            expected_price = float(expected_price * (1.0 + bias_adjustment))
+            expected_price = float(expected_price * (1.0 + bias_adjustment + float(external_bias)))
+            if expected_price <= 0.0:
+                expected_price = float(max(model_base_price * 0.25, 0.01))
 
             expected_change_pct = (
                 ((expected_price - model_base_price) / model_base_price) * 100.0
                 if model_base_price
                 else 0.0
             )
+            max_change_pct = min(0.25, 0.045 + 0.03 * (minutes / 15.0))
+            expected_change_pct = _clip(expected_change_pct, -max_change_pct, max_change_pct)
+            expected_price = float(model_base_price * (1.0 + expected_change_pct / 100.0))
             direction = "UP" if expected_change_pct > 0 else "DOWN" if expected_change_pct < 0 else "FLAT"
             interval_confidence = _safe_float(ai_result.get("confidence"), fallback_confidence_seed + 30.0)
             confidences.append(interval_confidence)
@@ -514,6 +524,21 @@ def build_target_price_forecast(
             if completed is not None:
                 completed_outcomes.append(completed)
 
+        # Compute bias observed from most recent completed outcomes (if any)
+        completed_bias_adjustment = 0.0
+        if completed_outcomes:
+            errs = []
+            for o in completed_outcomes:
+                try:
+                    model_base = float(o.get("Model", o.get("Model Base", 0.0)))
+                except Exception:
+                    model_base = float(o.get("Model Base", 0.0)) if o.get("Model Base") is not None else 0.0
+                denom = model_base if model_base > 0 else 1.0
+                err = (float(o.get("Actual Price", 0.0)) - float(o.get("Forecast Price", 0.0))) / denom
+                errs.append(err)
+            if errs:
+                completed_bias_adjustment = float(np.mean(errs))
+
         return {
             "rows": rows,
             "confidence": float(confidence),
@@ -533,6 +558,7 @@ def build_target_price_forecast(
                 "intervals": backtest_results,
             },
             "completed_outcomes": completed_outcomes,
+            "completed_bias_adjustment": completed_bias_adjustment,
         }
 
     except Exception as exc:

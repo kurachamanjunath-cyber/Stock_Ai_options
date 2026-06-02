@@ -300,57 +300,35 @@ def recommend_intraday_options(
         }
         
         signal = ai_result.get("signal") if ai_result.get("status") == "SUCCESS" else pattern_analysis["signal"]
+        if signal not in ["BUY_CALL", "BUY_PUT"]:
+            signal = pattern_analysis["signal"] if pattern_analysis["signal"] in ["BUY_CALL", "BUY_PUT"] else "WAIT"
+
         ai_confidence = float(ai_result.get("confidence", 0.0))
         pattern_confidence = float(pattern_analysis.get("confidence", 0.0))
         confidence = max(ai_confidence, pattern_confidence * 0.75)
-        atr = _safe_float(data.get("ATR", pd.Series(dtype=float)).iloc[-1] if "ATR" in data else current_price * 0.01, current_price * 0.01)
-        expected_move = max(abs(_safe_float(ai_result.get("expected_price"), current_price) - current_price), atr * 0.75)
+
+        atr = _safe_float(
+            data.get("ATR", pd.Series(dtype=float)).iloc[-1]
+            if "ATR" in data and not data.get("ATR").dropna().empty
+            else current_price * 0.01,
+            current_price * 0.01,
+        )
+        expected_price = _safe_float(ai_result.get("expected_price"), current_price)
+        expected_move_pct = abs(expected_price - current_price) / current_price if current_price else 0.0
+        expected_move_pct = float(np.clip(expected_move_pct, max(atr, 0.01), min(0.12, max(atr * 2, 0.05))))
+        expected_move = current_price * expected_move_pct
         atm_strike = _nearest_strike(current_price, strike_interval)
-        
-        # ===== AI ENSEMBLE SIGNAL WITH TECHNICAL CONTEXT =====
-        
+
         if signal == "BUY_CALL":
             target_underlying = max(resistance, current_price + expected_move)
-            stop_underlying = min(support, current_price - expected_move * 0.65)
-            recommendation["today_trades"].append(_option_trade(
-                "CALL", atm_strike, current_price, target_underlying, stop_underlying,
-                confidence, pattern_analysis["current_pattern"], "AI PRIMARY",
-                volatility, ai_result,
-            ))
-            recommendation["today_trades"].append(_option_trade(
-                "CALL", atm_strike + strike_interval, current_price, target_underlying, stop_underlying,
-                confidence * 0.82, pattern_analysis["current_pattern"], "AI OTM",
-                volatility, ai_result,
-            ))
-            for trade in recommendation["today_trades"]:
-                trade["upside_potential"] = float(((target_underlying - current_price) / current_price) * 100)
-
-            recommendation["signal"] = "BUY_CALL"
-            recommendation["overall_direction"] = "BULLISH"
-            recommendation["message"] = "AI ensemble predicts bullish intraday option setup."
-        
+            stop_underlying = max(support, current_price - expected_move * 0.35)
+            strike_candidates = [atm_strike, atm_strike + strike_interval]
+            option_type = "CALL"
         elif signal == "BUY_PUT":
             target_underlying = min(support, current_price - expected_move)
-            stop_underlying = max(resistance, current_price + expected_move * 0.65)
-            otm_strike = max(strike_interval, atm_strike - strike_interval) if atm_strike > strike_interval else atm_strike
-            recommendation["today_trades"].append(_option_trade(
-                "PUT", atm_strike, current_price, target_underlying, stop_underlying,
-                confidence, pattern_analysis["current_pattern"], "AI PRIMARY",
-                volatility, ai_result,
-            ))
-            recommendation["today_trades"].append(_option_trade(
-                "PUT", otm_strike, current_price, target_underlying, stop_underlying,
-                confidence * 0.82, pattern_analysis["current_pattern"], "AI OTM",
-                volatility, ai_result,
-            ))
-            for trade in recommendation["today_trades"]:
-                trade["downside_potential"] = float(((current_price - target_underlying) / current_price) * 100)
-
-            recommendation["signal"] = "BUY_PUT"
-            recommendation["overall_direction"] = "BEARISH"
-            recommendation["message"] = "AI ensemble predicts bearish intraday option setup."
-        
-        # ===== NEUTRAL/WAIT =====
+            stop_underlying = min(resistance, current_price + expected_move * 0.35)
+            strike_candidates = [atm_strike, max(strike_interval, atm_strike - strike_interval)]
+            option_type = "PUT"
         else:
             recommendation["signal"] = "WAIT"
             recommendation["overall_direction"] = "NEUTRAL"
@@ -358,7 +336,47 @@ def recommend_intraday_options(
                 "message",
                 "AI model does not see enough edge. Consider waiting for better setup."
             )
-        
+            recommendation["option_candidates"] = 0
+            return recommendation
+
+        def _trade_priority(idx: int):
+            return "AI PRIMARY" if idx == 0 else f"AI OTM {idx}"
+
+        for idx, strike in enumerate(sorted(set(strike_candidates))):
+            trade = _option_trade(
+                option_type,
+                strike,
+                current_price,
+                target_underlying,
+                stop_underlying,
+                confidence,
+                pattern_analysis["current_pattern"],
+                _trade_priority(idx),
+                volatility,
+                ai_result,
+            )
+            recommendation["today_trades"].append(trade)
+
+        if signal == "BUY_CALL":
+            for trade in recommendation["today_trades"]:
+                trade["upside_potential"] = float(((target_underlying - current_price) / current_price) * 100)
+
+            recommendation["signal"] = "BUY_CALL"
+            recommendation["overall_direction"] = "BULLISH"
+            recommendation["message"] = "AI ensemble predicts bullish intraday option setup."
+        else:
+            for trade in recommendation["today_trades"]:
+                trade["downside_potential"] = float(((current_price - target_underlying) / current_price) * 100)
+
+            recommendation["signal"] = "BUY_PUT"
+            recommendation["overall_direction"] = "BEARISH"
+            recommendation["message"] = "AI ensemble predicts bearish intraday option setup."
+
+        recommendation["option_candidates"] = len(recommendation["today_trades"])
+        recommendation["target_underlying"] = float(target_underlying)
+        recommendation["stop_underlying"] = float(stop_underlying)
+        recommendation["expected_move_pct"] = float(expected_move_pct * 100.0)
+
         return recommendation
     
     except Exception as e:

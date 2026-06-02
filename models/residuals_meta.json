@@ -1,0 +1,1 @@
+{"MCXNATURALGAS": {"model_path": "models/MCXNATURALGAS_residual.joblib", "samples": 2232, "mae": 0.14784732007024043}, "NG=F": {"model_path": "models/NG=F_residual.joblib", "samples": 40, "mae": 0.001127592045365801}}

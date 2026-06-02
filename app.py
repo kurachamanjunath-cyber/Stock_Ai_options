@@ -14,6 +14,7 @@ import warnings
 import json
 import queue
 import threading
+import os
 
 try:
     import websocket
@@ -34,6 +35,13 @@ try:
     from analytics.live_nse import get_live_nse_quote, get_nse_index_history
     from analytics.live_global import get_live_global_quote
     from analytics.target_price_forecast import FORECAST_INTERVALS, build_target_price_forecast
+    from analytics.online_correction import (
+        train_corrections_from_csv,
+        load_corrections,
+        apply_correction,
+    )
+    from analytics.retrainer import train_residual_models, load_residual_model
+    import joblib
 except ImportError as e:
     st.error(f"Analytics module error: {e}. Please ensure all files in analytics/ directory are created.")
     st.stop()
@@ -193,6 +201,115 @@ def _drain_ws_queue():
             break
 
 
+def _residual_model_path(asset_key: str) -> str:
+    return os.path.join('.', 'models', f"{asset_key}_residual.joblib")
+
+
+def _initialize_retrain_worker() -> None:
+    if "retrain_queue" not in st.session_state:
+        st.session_state.retrain_queue = queue.Queue(maxsize=1)
+        st.session_state.retrain_status = "idle"
+        st.session_state.last_retrain_time = None
+
+    if "retrain_thread" in st.session_state and st.session_state.retrain_thread is not None:
+        if st.session_state.retrain_thread.is_alive():
+            return
+
+    def _retrain_worker():
+        while True:
+            job = None
+            try:
+                job = st.session_state.retrain_queue.get()
+                if not job:
+                    continue
+                st.session_state.retrain_status = "running"
+                st.session_state.last_retrain_time = datetime.now().isoformat()
+                completed_file = job.get("completed_file")
+                asset_map = job.get("asset_map")
+                fetch_fn = job.get("fetch_fn")
+
+                trained = train_residual_models(
+                    completed_file,
+                    asset_map,
+                    fetch_fn,
+                    out_dir='models',
+                )
+
+                if trained:
+                    st.session_state.retrain_status = f"trained {len(trained)} model(s)"
+                else:
+                    st.session_state.retrain_status = "no retrain completed"
+            except Exception:
+                st.session_state.retrain_status = "retrain failed"
+                time.sleep(5)
+            finally:
+                if job is not None:
+                    try:
+                        st.session_state.retrain_queue.task_done()
+                    except Exception:
+                        pass
+
+    st.session_state.retrain_thread = threading.Thread(target=_retrain_worker, daemon=True)
+    st.session_state.retrain_thread.start()
+
+
+def _enqueue_retrain_request(completed_file: str, asset_map: dict, fetch_fn) -> None:
+    if not st.session_state.get('enable_retrain'):
+        return
+    _initialize_retrain_worker()
+    queue_obj = st.session_state.retrain_queue
+    if queue_obj.full():
+        return
+    try:
+        queue_obj.put_nowait({
+            'completed_file': completed_file,
+            'asset_map': asset_map,
+            'fetch_fn': fetch_fn,
+        })
+    except queue.Full:
+        pass
+
+
+def _enqueue_retrain_for_trade_signal(
+    completed_file: str,
+    asset_map: dict,
+    fetch_fn,
+    intraday_rec: Optional[dict] = None,
+) -> None:
+    if not st.session_state.get('enable_retrain'):
+        return
+    if not st.session_state.get('enable_signal_retrain'):
+        return
+    if not intraday_rec:
+        return
+    if intraday_rec.get('today_trades') or intraday_rec.get('signal') in ["BUY_CALL", "BUY_PUT"]:
+        _enqueue_retrain_request(completed_file, asset_map, fetch_fn)
+
+
+def _apply_saved_residual_bias(
+    asset_key: str,
+    forecast_history: pd.DataFrame,
+    close_col: str,
+    forecast_result: dict,
+    raw_model_base_price: float,
+) -> None:
+    model_path = _residual_model_path(asset_key)
+    model = load_residual_model(model_path)
+    if model is None:
+        return
+    try:
+        from analytics.target_price_forecast import _feature_frame
+        feats = _feature_frame(forecast_history, close_col).iloc[-1].fillna(0.0).values
+        last_forecast = float(forecast_result['rows'][-1].get('Forecast Expected Price', 0.0))
+        X = np.concatenate([feats, [last_forecast]])
+        pred_res = float(model.predict([X])[0])
+        if raw_model_base_price > 0:
+            st.session_state['forecast_bias'][asset_key] = pred_res / raw_model_base_price
+            save_forecast_bias(st.session_state['forecast_bias'])
+    except Exception:
+        pass
+
+
 def _get_ws_quote(kind: str, symbol: str):
     if "ws_live_data" not in st.session_state:
         return None
@@ -262,6 +379,52 @@ with st.sidebar:
         mcx_live_refresh = False
         nse_live_refresh = False
         global_live_refresh = False
+
+    # Per-asset online bias correction (updated from completed forecast validation)
+    FORECAST_BIAS_FILE = os.path.join('.', '.forecast_bias.json')
+
+    def load_forecast_bias() -> dict:
+        try:
+            if os.path.exists(FORECAST_BIAS_FILE):
+                with open(FORECAST_BIAS_FILE, 'r') as f:
+                    return json.load(f) or {}
+        except Exception:
+            pass
+        return {}
+
+    def save_forecast_bias(bias: dict) -> None:
+        try:
+            with open(FORECAST_BIAS_FILE, 'w') as f:
+                json.dump(bias, f)
+        except Exception:
+            pass
+
+    if "forecast_bias" not in st.session_state:
+        st.session_state["forecast_bias"] = load_forecast_bias()
+
+    COMPLETED_OUTCOMES_FILE = os.path.join('.', '.completed_outcomes.csv')
+
+    enable_retrain = st.checkbox(
+        "Enable incremental retraining (opt-in)",
+        value=True,
+        help="Collect completed outcomes and train per-asset residual models periodically for live option setups.",
+        key="enable_retrain",
+    )
+    enable_signal_retrain = st.checkbox(
+        "Auto train when intraday trade signal appears",
+        value=True,
+        help="Only enqueue background model retraining after a new intraday BUY/SELL signal is generated.",
+        key="enable_signal_retrain",
+    )
+    if enable_retrain:
+        _initialize_retrain_worker()
+
+    retrain_status = st.session_state.get("retrain_status", "idle")
+    last_retrain_time = st.session_state.get("last_retrain_time")
+    status_text = f"Background retrain: {retrain_status}"
+    if last_retrain_time:
+        status_text += f" (last updated {last_retrain_time})"
+    st.caption(status_text)
     
     # Option pricing parameters
     st.markdown("---")
@@ -504,6 +667,7 @@ def cached_build_target_price_forecast(
     volume_col: Optional[str] = "Volume",
     sentiment_data: Optional[Dict] = None,
     intervals: Iterable[Tuple[str, int]] = FORECAST_INTERVALS,
+    external_bias: float = 0.0,
 ) -> dict:
     """Cached wrapper around the target price forecast engine."""
     return build_target_price_forecast(
@@ -513,6 +677,7 @@ def cached_build_target_price_forecast(
         volume_col=volume_col,
         sentiment_data=sentiment_data,
         intervals=intervals,
+        external_bias=external_bias,
     )
 
 
@@ -904,12 +1069,18 @@ with tab1:
     sr_levels = calculate_support_resistance(data, close_col)
     
     # Get intraday options recommendation
-    intraday_rec = recommend_intraday_options(data, current_price, strike_interval, close_col)
+    intraday_rec = recommend_intraday_options(data, current_price, strike_interval, close_col) or {}
     ai_model = intraday_rec.get("ai_model", {})
+    _enqueue_retrain_for_trade_signal(
+        COMPLETED_OUTCOMES_FILE,
+        TARGET_FORECAST_ASSETS,
+        fetch_forecast_history,
+        intraday_rec,
+    )
     
     # Get volume anomaly
     volume_anomaly = detect_volume_anomaly(data[volume_col] if volume_col else data["Close"], window=20)
-    
+
     # Get sentiment
     sentiment_data = analyze_news_sentiment(asset_name.replace("MCX", "").upper(), num_articles=5)
     
@@ -1010,6 +1181,31 @@ with tab1:
     # Actionable recommendation
     st.markdown("### 💡 TODAY'S TRADE SETUP")
     
+    trade_count = intraday_rec.get("option_candidates", 0)
+    today_trades = intraday_rec.get("today_trades") or []
+    best_trade = today_trades[0] if today_trades else None
+    if best_trade:
+        preferred_strike = format_strike_value(best_trade["strike"], display_currency)
+        preferred_entry = format_price_dynamic(best_trade["entry_price"], display_currency)
+        preferred_target = format_price_dynamic(best_trade["target_price"], display_currency)
+        preferred_stop = format_price_dynamic(best_trade["stop_loss"], display_currency)
+        underlying_target = format_price_dynamic(best_trade.get("target_underlying", current_price), display_currency)
+        underlying_stop = format_price_dynamic(best_trade.get("stop_underlying", current_price), display_currency)
+    else:
+        preferred_strike = preferred_entry = preferred_target = preferred_stop = underlying_target = underlying_stop = "N/A"
+
+    st.markdown(f"""
+    **📌 Trade Summary:**
+    - **Candidate Trades:** {trade_count}
+    - **Preferred Setup:** {intraday_rec.get('signal', 'WAIT').replace('_', ' ')}
+    - **Preferred Strike:** {preferred_strike}
+    - **Option Entry:** {preferred_entry}
+    - **Option Target:** {preferred_target}
+    - **Option Stop:** {preferred_stop}
+    - **Underlying Target:** {underlying_target}
+    - **Underlying Stop:** {underlying_stop}
+    """)
+
     if pattern_result["signal"] == "BUY_CALL":
         st.success(f"""
         **🟢 BUY CALL OPTION - BULLISH SETUP**
@@ -1048,6 +1244,35 @@ with tab1:
         - Recommended: Monitor support ({display_currency}{sr_levels['support']:.2f}) and resistance ({display_currency}{sr_levels['resistance']:.2f}) levels
         - Action: Wait for breakout or pattern confirmation
         """)
+
+    # Recommended option trade table
+    if intraday_rec.get("today_trades"):
+        st.markdown("### 🔢 Recommended Option Trades")
+        trades_df = pd.DataFrame(intraday_rec["today_trades"]).copy()
+        display_cols = [
+            "trade_id", "option_type", "strike", "entry_price", "target", "stop",
+            "confidence", "priority", "expected_move_pct", "underlying_direction",
+            "target_underlying", "stop_underlying", "status"
+        ]
+        trades_df = trades_df[[col for col in display_cols if col in trades_df.columns]]
+        trades_df = trades_df.rename(columns={
+            "option_type": "Option",
+            "strike": "Strike",
+            "entry_price": "Entry",
+            "target": "Target",
+            "stop": "Stop",
+            "confidence": "Confidence",
+            "priority": "Priority",
+            "expected_move_pct": "Expected Move (%)",
+            "underlying_direction": "Underlying Dir",
+            "target_underlying": "Underlying Target",
+            "stop_underlying": "Underlying Stop",
+            "status": "Signal Status",
+        })
+        st.dataframe(trades_df, use_container_width=True)
+        st.caption(f"Generated {len(trades_df)} option candidate trade(s) for today.")
+    else:
+        st.info("No actionable option trades were generated for the current intraday setup.")
 
 # ============ TAB 2: PRICE & VOLUME ============
 
@@ -1199,7 +1424,8 @@ with tab5:
     sr_levels = calculate_support_resistance(data, close_col)
     
     # Get intraday options recommendation
-    intraday_rec = recommend_intraday_options(data, current_price, strike_interval, close_col)
+    intraday_rec = recommend_intraday_options(data, current_price, strike_interval, close_col) or {}
+    ai_model = intraday_rec.get("ai_model", {})
     
     # Display pattern analysis
     col1, col2, col3, col4 = st.columns(4)
@@ -1273,6 +1499,31 @@ with tab5:
                     st.metric("R:R", f"{trade['risk_reward_ratio']:.2f}")
             
             st.divider()
+
+        # Show the candidate trade table for easy review
+        if len(intraday_rec["today_trades"]) > 1:
+            trades_df = pd.DataFrame(intraday_rec["today_trades"]).copy()
+            display_cols = [
+                "type", "strike", "entry_price", "target_price", "stop_loss",
+                "target_underlying", "stop_underlying", "confidence", "priority",
+                "risk_reward_ratio", "expected_move_pct"
+            ]
+            trades_df = trades_df[[col for col in display_cols if col in trades_df.columns]]
+            trades_df = trades_df.rename(columns={
+                "type": "Option",
+                "strike": "Strike",
+                "entry_price": "Entry",
+                "target_price": "Target",
+                "stop_loss": "Stop",
+                "target_underlying": "Underlying Target",
+                "stop_underlying": "Underlying Stop",
+                "confidence": "Confidence",
+                "priority": "Priority",
+                "risk_reward_ratio": "R:R",
+                "expected_move_pct": "Expected Move (%)",
+            })
+            st.dataframe(trades_df, use_container_width=True)
+            st.caption(f"Generated {len(trades_df)} option candidate trade(s) for the current intraday signal.")
     else:
         st.info(f"⚠️ {intraday_rec.get('message', 'No clear trading pattern detected for today.')}")
     
@@ -1424,26 +1675,33 @@ def render_target_price_forecast(asset_keys=None):
                 else raw_model_base_price
             )
             model_base_price = raw_model_base_price
-            price_scale_factor = 1.0
 
             if asset_key.startswith("MCX"):
                 forecast_currency = "₹"
-                if live_quote and live_quote.get("price") is not None and raw_model_base_price > 0:
-                    price_scale_factor = live_price / raw_model_base_price
-                    model_base_price = raw_model_base_price * price_scale_factor
             elif asset_key in ["NIFTY", "SENSEX", "BANKNIFTY"]:
                 forecast_currency = "₹"
             else:
                 forecast_currency = asset_currency
+
+            if asset_key.startswith("MCX") and live_quote and live_quote.get("price") is not None:
+                forecast_history = rebase_history_to_live_price(
+                    forecast_history,
+                    live_price,
+                    forecast_close_col,
+                )
+                forecast_history = apply_live_mcx_quote(forecast_history, live_quote)
+                raw_model_base_price = float(forecast_history[forecast_close_col].iloc[-1])
+                model_base_price = raw_model_base_price
 
             forecast_history = apply_live_forecast_quote(forecast_history, asset_key, live_quote)
             forecast_history = add_forecast_indicators(forecast_history, forecast_close_col)
             sentiment_for_forecast = get_live_forecast_sentiment(asset_key, asset_label)
 
             forecast_current_price = raw_model_base_price
-            if not asset_key.startswith("MCX") and live_quote and live_quote.get("price") is not None:
+            if live_quote and live_quote.get("price") is not None:
                 forecast_current_price = live_price
 
+            external_bias = float(st.session_state.get("forecast_bias", {}).get(asset_key, 0.0))
             forecast_result = cached_build_target_price_forecast(
                 forecast_history,
                 forecast_current_price,
@@ -1451,13 +1709,9 @@ def render_target_price_forecast(asset_keys=None):
                 volume_col=forecast_volume_col,
                 sentiment_data=sentiment_for_forecast,
                 intervals=FORECAST_INTERVALS,
+                external_bias=external_bias,
             )
             if asset_key.startswith("MCX") and live_quote and live_quote.get("price") is not None and raw_model_base_price > 0:
-                forecast_result = scale_forecast_result_prices(
-                    forecast_result,
-                    price_scale_factor,
-                    live_price,
-                )
                 forecast_current_price = live_price
 
             if len(asset_keys) == 1:
@@ -1477,6 +1731,84 @@ def render_target_price_forecast(asset_keys=None):
                     "Status": forecast_result.get("message", "Forecast unavailable"),
                 })
                 continue
+
+            # Update per-asset online bias from completed outcomes (exponential smoothing)
+            if forecast_result.get("completed_bias_adjustment") is not None:
+                new_bias = float(forecast_result.get("completed_bias_adjustment", 0.0))
+                old_bias = float(st.session_state.get("forecast_bias", {}).get(asset_key, 0.0))
+                updated_bias = old_bias * 0.7 + new_bias * 0.3
+                st.session_state["forecast_bias"][asset_key] = float(updated_bias)
+                try:
+                    save_forecast_bias(st.session_state["forecast_bias"])
+                except Exception:
+                    pass
+                # Append completed outcomes to persistent CSV for retraining
+                completed_file = os.path.join('.', '.completed_outcomes.csv')
+                try:
+                    import csv
+                    rows = forecast_result.get('completed_outcomes', [])
+                    if rows:
+                        header = [
+                            'asset', 'timestamp', 'Interval', 'Forecast Price', 'Actual Price', 'Model Base', 'Target Met', 'Forecast Change %', 'Actual Change %', 'Confidence', 'Model'
+                        ]
+                        write_header = not os.path.exists(completed_file)
+                        with open(completed_file, 'a', newline='') as cf:
+                            writer = csv.DictWriter(cf, fieldnames=header)
+                            if write_header:
+                                writer.writeheader()
+                            for o in rows:
+                                writer.writerow({
+                                    'asset': asset_key,
+                                    'timestamp': datetime.now().isoformat(),
+                                    'Interval': o.get('Interval'),
+                                    'Forecast Price': o.get('Forecast Price'),
+                                    'Actual Price': o.get('Actual Price'),
+                                    'Model Base': o.get('Model Base'),
+                                    'Target Met': o.get('Target Met'),
+                                    'Forecast Change %': o.get('Forecast Change %'),
+                                    'Actual Change %': o.get('Actual Change %'),
+                                    'Confidence': o.get('Confidence'),
+                                    'Model': o.get('Model'),
+                                })
+                        # Retrain simple linear corrections and save
+                        corrections_file = os.path.join('.', '.forecast_corrections.json')
+                        try:
+                            train_corrections_from_csv(completed_file, corrections_file)
+                            corrections = load_corrections(corrections_file)
+                            # update forecast_bias from corrections if available
+                            c = corrections.get(asset_key)
+                            if c:
+                                # bias approx = multiplier - 1
+                                m = float(c.get('m', 1.0))
+                                st.session_state['forecast_bias'][asset_key] = m - 1.0
+                                save_forecast_bias(st.session_state['forecast_bias'])
+
+                            # If incremental retraining is enabled, enqueue residual retraining in the background
+                            if st.session_state.get('enable_retrain'):
+                                try:
+                                    _enqueue_retrain_request(
+                                        completed_file,
+                                        TARGET_FORECAST_ASSETS,
+                                        fetch_forecast_history,
+                                    )
+                                except Exception:
+                                    pass
+
+                            # If a previously trained residual model exists, apply it without blocking the UI.
+                            try:
+                                _apply_saved_residual_bias(
+                                    asset_key,
+                                    forecast_history,
+                                    forecast_close_col,
+                                    forecast_result,
+                                    raw_model_base_price,
+                                )
+                            except Exception:
+                                pass
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
 
             summary_row = {
                 "Instrument": asset_label,
@@ -1504,6 +1836,7 @@ def render_target_price_forecast(asset_keys=None):
             completed_outcomes = forecast_result.get("completed_outcomes", [])
             if completed_outcomes and len(asset_keys) == 1:
                 st.subheader("📈 Completed Forecast Validation")
+                st.caption("Historic completed forecasts are shown with the original prediction time and realized result.")
                 completed_df = pd.DataFrame(completed_outcomes)
                 completed_df["Target Met"] = completed_df["Target Met"].map({True: "YES", False: "NO"})
                 completed_df["Model Base"] = completed_df["Model Base"].apply(lambda x: format_forecast_price(x, forecast_currency))
@@ -1512,7 +1845,12 @@ def render_target_price_forecast(asset_keys=None):
                 completed_df["Forecast Change %"] = completed_df["Forecast Change %"].map(lambda x: f"{x:.2f}%")
                 completed_df["Actual Change %"] = completed_df["Actual Change %"].map(lambda x: f"{x:.2f}%")
                 completed_df["Confidence"] = completed_df["Confidence"].map(lambda x: f"{x:.0f}%")
+                interval_order = {"15 mins": 1, "30 mins": 2, "45 mins": 3, "1 hr": 4, "2 hr": 5, "3 hr": 6, "4 hr": 7, "5 hr": 8}
+                if "Interval" in completed_df.columns:
+                    completed_df["_interval_rank"] = completed_df["Interval"].map(interval_order).fillna(999)
+                    completed_df = completed_df.sort_values("_interval_rank").drop(columns=["_interval_rank"])
                 display_cols = [
+                    "Forecasted At",
                     "Interval",
                     "Model Base",
                     "Forecast Price",
