@@ -3,6 +3,7 @@ import yfinance as yf
 import pandas as pd
 import numpy as np
 import ta
+from typing import Dict, Iterable, Optional, Tuple
 from sklearn.model_selection import train_test_split
 from sklearn.ensemble import RandomForestRegressor
 from sklearn.preprocessing import StandardScaler
@@ -435,9 +436,29 @@ def fetch_forecast_history(yf_ticker: str, asset_key: str) -> pd.DataFrame:
             if nse_history is not None and not nse_history.empty:
                 return nse_history.tail(240)
 
-        history = yf.download(yf_ticker, period="5d", interval="5m", progress=False)
+        history = yf.download(
+            yf_ticker,
+            period="5d",
+            interval="5m",
+            progress=False,
+            threads=False,
+        )
         if history.empty:
-            history = yf.download(yf_ticker, period="1mo", progress=False)
+            history = yf.download(
+                yf_ticker,
+                period="2d",
+                interval="5m",
+                progress=False,
+                threads=False,
+            )
+        if history.empty:
+            history = yf.download(
+                yf_ticker,
+                period="1mo",
+                interval="15m",
+                progress=False,
+                threads=False,
+            )
 
         if isinstance(history.columns, pd.MultiIndex):
             history.columns = history.columns.get_level_values(0)
@@ -448,6 +469,7 @@ def fetch_forecast_history(yf_ticker: str, asset_key: str) -> pd.DataFrame:
         return pd.DataFrame()
 
 
+@st.cache_data(ttl=300, show_spinner=False)
 def add_forecast_indicators(history: pd.DataFrame, close_col_name: str = "Close") -> pd.DataFrame:
     """Add the indicators used by the target-price forecast engine."""
     if history.empty or close_col_name not in history.columns:
@@ -475,6 +497,26 @@ def add_forecast_indicators(history: pd.DataFrame, close_col_name: str = "Close"
         pass
 
     return enriched
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def cached_build_target_price_forecast(
+    data: pd.DataFrame,
+    current_price: float,
+    close_col: str = "Close",
+    volume_col: Optional[str] = "Volume",
+    sentiment_data: Optional[Dict] = None,
+    intervals: Iterable[Tuple[str, int]] = FORECAST_INTERVALS,
+) -> dict:
+    """Cached wrapper around the target price forecast engine."""
+    return build_target_price_forecast(
+        data,
+        current_price,
+        close_col=close_col,
+        volume_col=volume_col,
+        sentiment_data=sentiment_data,
+        intervals=intervals,
+    )
 
 
 def rebase_history_to_live_price(
@@ -529,9 +571,9 @@ def scale_forecast_result_prices(
     return scaled
 
 
-@st.cache_data(ttl=1, show_spinner=False)
+@st.cache_data(ttl=60, show_spinner=False)
 def get_forecast_sentiment(asset_label: str) -> dict:
-    """Refresh commodity-news sentiment with the same 1-second cadence as quotes."""
+    """Refresh commodity-news sentiment, caching results briefly to avoid repeated requests."""
     query = (
         asset_label.replace("(MCX India)", "")
         .replace("(Global)", "")
@@ -1234,7 +1276,7 @@ def render_target_price_forecast():
         forecast_history = add_forecast_indicators(forecast_history, forecast_close_col)
         sentiment_for_forecast = get_forecast_sentiment(asset_label)
 
-        forecast_result = build_target_price_forecast(
+        forecast_result = cached_build_target_price_forecast(
             forecast_history,
             raw_model_base_price,
             close_col=forecast_close_col,
