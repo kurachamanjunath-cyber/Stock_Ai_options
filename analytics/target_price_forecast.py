@@ -5,6 +5,9 @@ from typing import Dict, Iterable, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
+from sklearn.ensemble import ExtraTreesRegressor, GradientBoostingRegressor, RandomForestRegressor
+from sklearn.linear_model import ElasticNet, Ridge
+from sklearn.preprocessing import StandardScaler
 
 from analytics.candlestick_patterns import (
     calculate_support_resistance,
@@ -112,6 +115,120 @@ def _open_interest_bias(data: pd.DataFrame) -> Tuple[float, Dict]:
     return _clip(oi_momentum / 100.0, -1.0, 1.0) * 0.0005, oi_result
 
 
+def _feature_frame(data: pd.DataFrame, close_col: str) -> pd.DataFrame:
+    close = data[close_col].astype(float)
+    high = data["High"].astype(float)
+    low = data["Low"].astype(float)
+    open_price = data["Open"].astype(float)
+    volume = data["Volume"].astype(float) if "Volume" in data.columns else pd.Series(0.0, index=data.index)
+
+    features = pd.DataFrame(index=data.index)
+    features["return_1"] = close.pct_change()
+    features["return_3"] = close.pct_change(3)
+    features["return_6"] = close.pct_change(6)
+    features["return_12"] = close.pct_change(12)
+    features["range_pct"] = (high - low) / close.replace(0, np.nan)
+    features["body_pct"] = (close - open_price) / close.replace(0, np.nan)
+    features["upper_wick_pct"] = (high - np.maximum(open_price, close)) / close.replace(0, np.nan)
+    features["lower_wick_pct"] = (np.minimum(open_price, close) - low) / close.replace(0, np.nan)
+    features["sma_10_gap"] = (close - data.get("SMA_10", close.rolling(10).mean())) / close.replace(0, np.nan)
+    features["sma_20_gap"] = (close - data.get("SMA_20", close.rolling(20).mean())) / close.replace(0, np.nan)
+    features["sma_spread"] = (
+        data.get("SMA_10", close.rolling(10).mean()) -
+        data.get("SMA_20", close.rolling(20).mean())
+    ) / close.replace(0, np.nan)
+    features["rsi"] = data.get("RSI_14", pd.Series(50.0, index=data.index))
+    features["macd_spread"] = (
+        data.get("MACD", pd.Series(0.0, index=data.index)) -
+        data.get("MACD_Signal", pd.Series(0.0, index=data.index))
+    )
+    features["atr_pct"] = data.get("ATR", high - low) / close.replace(0, np.nan)
+    features["volume_change"] = volume.pct_change().replace([np.inf, -np.inf], np.nan)
+    features["volume_trend"] = data.get("Volume_Trend", pd.Series(0.0, index=data.index))
+    return features.replace([np.inf, -np.inf], np.nan)
+
+
+def _ai_forecast_interval(
+    clean: pd.DataFrame,
+    close_col: str,
+    horizon_steps: int,
+    fallback_price: float,
+) -> Dict:
+    """Predict a horizon price using a local multi-model regression ensemble."""
+    try:
+        features = _feature_frame(clean, close_col)
+        close = clean[close_col].astype(float)
+        target_return = close.shift(-horizon_steps) / close - 1.0
+
+        train_x = features.iloc[:-horizon_steps].copy()
+        train_y = target_return.iloc[:-horizon_steps].copy()
+        valid_mask = train_x.notna().all(axis=1) & train_y.notna()
+        train_x = train_x[valid_mask]
+        train_y = train_y[valid_mask]
+
+        if len(train_x) < 45:
+            return {
+                "status": "FALLBACK",
+                "price": fallback_price,
+                "confidence": 20.0,
+                "model": "insufficient candle history",
+            }
+
+        split = max(30, int(len(train_x) * 0.8))
+        x_train = train_x.iloc[:split]
+        y_train = train_y.iloc[:split]
+        x_valid = train_x.iloc[split:]
+        y_valid = train_y.iloc[split:]
+
+        scaler = StandardScaler()
+        x_train_scaled = scaler.fit_transform(x_train)
+        x_valid_scaled = scaler.transform(x_valid) if len(x_valid) else x_train_scaled
+        latest = features.iloc[[-1]].fillna(train_x.median())
+        latest_scaled = scaler.transform(latest)
+
+        models = [
+            RandomForestRegressor(n_estimators=180, max_depth=8, min_samples_leaf=3, random_state=42),
+            ExtraTreesRegressor(n_estimators=180, max_depth=8, min_samples_leaf=3, random_state=42),
+            GradientBoostingRegressor(n_estimators=140, learning_rate=0.045, max_depth=3, random_state=42),
+            Ridge(alpha=1.0),
+            ElasticNet(alpha=0.0005, l1_ratio=0.2, random_state=42),
+        ]
+
+        preds = []
+        scores = []
+        for model in models:
+            model.fit(x_train_scaled, y_train)
+            preds.append(float(model.predict(latest_scaled)[0]))
+            if len(x_valid):
+                valid_pred = model.predict(x_valid_scaled)
+                mae = float(np.mean(np.abs(valid_pred - y_valid.values)))
+                baseline = float(np.mean(np.abs(y_valid.values))) or 1e-9
+                scores.append(_clip(1.0 - (mae / baseline), 0.0, 1.0))
+
+        pred_return = float(np.median(preds))
+        dispersion = float(np.std(preds))
+        validation_score = float(np.mean(scores)) if scores else 0.45
+        confidence = _clip((validation_score * 70.0) + max(0.0, 30.0 - dispersion * 2000.0), 5.0, 95.0)
+        price = float(fallback_price * (1.0 + pred_return))
+
+        return {
+            "status": "SUCCESS",
+            "price": price,
+            "predicted_return": pred_return,
+            "confidence": confidence,
+            "validation_score": validation_score,
+            "dispersion": dispersion,
+            "model": "RF + ExtraTrees + GradientBoosting + Ridge + ElasticNet",
+        }
+    except Exception as exc:
+        return {
+            "status": "ERROR",
+            "price": fallback_price,
+            "confidence": 5.0,
+            "model": str(exc),
+        }
+
+
 def build_target_price_forecast(
     data: pd.DataFrame,
     current_price: float,
@@ -145,7 +262,8 @@ def build_target_price_forecast(
                 "message": "No close-price data available",
             }
 
-        current_price = _safe_float(current_price, _latest(clean[close_col]))
+        model_base_price = _latest(clean[close_col])
+        current_price = _safe_float(current_price, model_base_price)
         pattern = detect_candlestick_patterns(clean, close_col)
         support_resistance = calculate_support_resistance(clean, close_col)
 
@@ -169,58 +287,48 @@ def build_target_price_forecast(
         sentiment = _sentiment_bias(sentiment_data)
 
         volume_score = _safe_float(volume.get("anomaly_score"), 0.0)
-        volume_multiplier = 1.0 + min(volume_score, 100.0) / 350.0
-        base_drift = (momentum + pattern_component + technical + sentiment + oi_bias) * volume_multiplier
-
-        returns = clean[close_col].pct_change().replace([np.inf, -np.inf], np.nan).dropna()
-        volatility = _safe_float(returns.tail(48).std(), 0.0)
-        atr = _latest(clean.get("ATR", pd.Series(dtype=float)), current_price * volatility)
-        atr_pct = (atr / current_price) if current_price > 0 else volatility
-        interval_volatility = max(volatility, atr_pct / 14.0, 0.0001)
-
-        support = _safe_float(support_resistance.get("support"), current_price * 0.995)
-        resistance = _safe_float(support_resistance.get("resistance"), current_price * 1.005)
-        confidence_seed = (
-            _safe_float(pattern.get("confidence"), 0.0) * 0.35
-            + min(volume_score, 100.0) * 0.20
-            + _safe_float(sentiment_data.get("confidence"), 0.0) * 0.15 if sentiment_data else 10.0
+        base_drift = momentum + pattern_component + technical + sentiment + oi_bias
+        fallback_confidence_seed = (
+            _safe_float(pattern.get("confidence"), 0.0) * 0.30
+            + min(volume_score, 100.0) * 0.15
+            + (_safe_float(sentiment_data.get("confidence"), 0.0) * 0.10 if sentiment_data else 0.0)
         )
-        confidence = _clip(confidence_seed + 35.0, 5.0, 95.0)
 
         rows = []
+        confidences = []
         for label, minutes in intervals:
-            horizon_units = max(minutes / 15.0, 1.0)
-            drift = base_drift * horizon_units
-            volatility_cushion = interval_volatility * np.sqrt(horizon_units) * 0.25
-
-            raw_target = current_price * (1.0 + drift)
-            if raw_target >= current_price:
-                expected_price = min(raw_target + current_price * volatility_cushion, resistance)
-                direction = "UP"
-            else:
-                expected_price = max(raw_target - current_price * volatility_cushion, support)
-                direction = "DOWN"
+            horizon_steps = max(1, round(minutes / 5))
+            fallback_price = model_base_price * (1.0 + base_drift * max(minutes / 15.0, 1.0))
+            ai_result = _ai_forecast_interval(clean, close_col, horizon_steps, fallback_price)
+            expected_price = _safe_float(ai_result.get("price"), fallback_price)
 
             expected_change_pct = (
-                ((expected_price - current_price) / current_price) * 100.0
-                if current_price
+                ((expected_price - model_base_price) / model_base_price) * 100.0
+                if model_base_price
                 else 0.0
             )
+            direction = "UP" if expected_change_pct > 0 else "DOWN" if expected_change_pct < 0 else "FLAT"
+            interval_confidence = _safe_float(ai_result.get("confidence"), fallback_confidence_seed + 30.0)
+            confidences.append(interval_confidence)
 
             rows.append(
                 {
                     "Interval": label,
                     "Current Price": float(current_price),
+                    "Model Base Price": float(model_base_price),
                     "Forecast Expected Price": float(expected_price),
                     "Expected Change %": float(expected_change_pct),
                     "Direction": direction if abs(expected_change_pct) >= 0.01 else "FLAT",
-                    "Confidence %": float(confidence),
+                    "Confidence %": float(interval_confidence),
+                    "Model": ai_result.get("model", "AI ensemble"),
                 }
             )
 
-        if base_drift > 0.0002:
+        confidence = _clip(float(np.mean(confidences)) if confidences else 0.0, 5.0, 95.0)
+        final_change = rows[-1]["Expected Change %"] if rows else 0.0
+        if final_change > 0.05:
             signal = "BULLISH"
-        elif base_drift < -0.0002:
+        elif final_change < -0.05:
             signal = "BEARISH"
         else:
             signal = "NEUTRAL"
@@ -230,6 +338,7 @@ def build_target_price_forecast(
             "confidence": float(confidence),
             "signal": signal,
             "base_drift": float(base_drift),
+            "model": "AI ensemble per interval",
             "pattern": pattern,
             "support_resistance": support_resistance,
             "volume": volume,

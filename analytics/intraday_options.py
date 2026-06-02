@@ -2,7 +2,235 @@
 import pandas as pd
 import numpy as np
 from typing import Dict
+from sklearn.ensemble import GradientBoostingClassifier, RandomForestClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.preprocessing import StandardScaler
 from .candlestick_patterns import detect_candlestick_patterns, calculate_support_resistance
+from .greeks import calculate_greeks
+
+
+def _nearest_strike(current_price: float, strike_interval: float) -> float:
+    """Round to the nearest valid strike without allowing zero-priced strikes."""
+    if current_price <= 0:
+        return 0.0
+    if strike_interval <= 0:
+        return float(current_price)
+    return float(max(strike_interval, round(current_price / strike_interval) * strike_interval))
+
+
+def _safe_float(value, default: float = 0.0) -> float:
+    try:
+        if pd.isna(value):
+            return default
+        return float(value)
+    except Exception:
+        return default
+
+
+def _realized_volatility(closes: np.ndarray) -> float:
+    returns = pd.Series(closes).pct_change().dropna()
+    if returns.empty:
+        return 0.2
+    annualized = float(returns.tail(60).std() * np.sqrt(252))
+    return min(1.5, max(0.05, annualized))
+
+
+def _build_ai_feature_frame(data: pd.DataFrame, close_col: str) -> pd.DataFrame:
+    model_data = data.copy()
+    close = model_data[close_col].astype(float)
+    high = model_data["High"].astype(float)
+    low = model_data["Low"].astype(float)
+    open_price = model_data["Open"].astype(float)
+
+    model_data["return_1"] = close.pct_change()
+    model_data["return_3"] = close.pct_change(3)
+    model_data["return_5"] = close.pct_change(5)
+    model_data["return_10"] = close.pct_change(10)
+    model_data["range_pct"] = (high - low) / close.replace(0, np.nan)
+    model_data["body_pct"] = (close - open_price) / close.replace(0, np.nan)
+    model_data["upper_wick_pct"] = (high - np.maximum(open_price, close)) / close.replace(0, np.nan)
+    model_data["lower_wick_pct"] = (np.minimum(open_price, close) - low) / close.replace(0, np.nan)
+    model_data["sma_10_gap"] = (close - model_data.get("SMA_10", close.rolling(10).mean())) / close.replace(0, np.nan)
+    model_data["sma_20_gap"] = (close - model_data.get("SMA_20", close.rolling(20).mean())) / close.replace(0, np.nan)
+    model_data["sma_spread"] = (
+        model_data.get("SMA_10", close.rolling(10).mean()) -
+        model_data.get("SMA_20", close.rolling(20).mean())
+    ) / close.replace(0, np.nan)
+    model_data["rsi"] = model_data.get("RSI_14", pd.Series(index=model_data.index, data=50.0))
+    model_data["macd_spread"] = (
+        model_data.get("MACD", pd.Series(index=model_data.index, data=0.0)) -
+        model_data.get("MACD_Signal", pd.Series(index=model_data.index, data=0.0))
+    )
+    model_data["atr_pct"] = model_data.get("ATR", high - low) / close.replace(0, np.nan)
+    model_data["volume_trend"] = model_data.get("Volume_Trend", pd.Series(index=model_data.index, data=0.0))
+
+    feature_cols = [
+        "return_1", "return_3", "return_5", "return_10", "range_pct", "body_pct",
+        "upper_wick_pct", "lower_wick_pct", "sma_10_gap", "sma_20_gap", "sma_spread",
+        "rsi", "macd_spread", "atr_pct", "volume_trend",
+    ]
+    return model_data[feature_cols].replace([np.inf, -np.inf], np.nan)
+
+
+def _predict_intraday_direction_ai(data: pd.DataFrame, current_price: float, close_col: str) -> Dict:
+    """Train a compact local ensemble and predict the next-candle direction."""
+    try:
+        if len(data) < 60:
+            return {
+                "status": "FALLBACK",
+                "message": "Need at least 60 candles for AI direction model",
+                "signal": "WAIT",
+                "confidence": 0.0,
+            }
+
+        features = _build_ai_feature_frame(data, close_col)
+        closes = data[close_col].astype(float)
+        next_return = closes.shift(-1) / closes - 1.0
+        threshold = max(0.0005, float(next_return.abs().rolling(30).median().iloc[-2] or 0.0005) * 0.35)
+        target = (next_return > threshold).astype(int)
+
+        train_frame = features.iloc[:-1].copy()
+        train_target = target.iloc[:-1]
+        valid_mask = train_frame.notna().all(axis=1) & train_target.notna()
+        train_frame = train_frame[valid_mask]
+        train_target = train_target[valid_mask]
+
+        if len(train_frame) < 45 or train_target.nunique() < 2:
+            return {
+                "status": "FALLBACK",
+                "message": "Not enough directional variation for AI model",
+                "signal": "WAIT",
+                "confidence": 0.0,
+            }
+
+        split = max(30, int(len(train_frame) * 0.8))
+        X_train = train_frame.iloc[:split]
+        y_train = train_target.iloc[:split]
+        X_valid = train_frame.iloc[split:]
+        y_valid = train_target.iloc[split:]
+
+        scaler = StandardScaler()
+        X_train_scaled = scaler.fit_transform(X_train)
+        X_valid_scaled = scaler.transform(X_valid) if len(X_valid) else X_train_scaled
+        latest_features = features.iloc[[-1]].fillna(train_frame.median())
+        latest_scaled = scaler.transform(latest_features)
+
+        models = [
+            RandomForestClassifier(n_estimators=160, max_depth=7, min_samples_leaf=3, random_state=42),
+            GradientBoostingClassifier(n_estimators=120, learning_rate=0.045, max_depth=3, random_state=42),
+            LogisticRegression(max_iter=1000, class_weight="balanced", random_state=42),
+        ]
+
+        probabilities = []
+        accuracies = []
+        for model in models:
+            model.fit(X_train_scaled, y_train)
+            probabilities.append(float(model.predict_proba(latest_scaled)[0][1]))
+            if len(X_valid):
+                accuracies.append(float((model.predict(X_valid_scaled) == y_valid.values).mean()))
+
+        prob_up = float(np.mean(probabilities))
+        validation_accuracy = float(np.mean(accuracies)) if accuracies else 0.5
+        edge = abs(prob_up - 0.5) * 2.0
+        confidence = min(95.0, max(35.0, (edge * 70.0) + (validation_accuracy * 30.0)))
+
+        if prob_up >= 0.56:
+            signal = "BUY_CALL"
+            direction = "BULLISH"
+        elif prob_up <= 0.44:
+            signal = "BUY_PUT"
+            direction = "BEARISH"
+        else:
+            signal = "WAIT"
+            direction = "NEUTRAL"
+
+        recent_atr_pct = _safe_float(features["atr_pct"].dropna().tail(20).mean(), 0.01)
+        expected_move_pct = max(recent_atr_pct * (0.65 + edge), threshold)
+        expected_price = (
+            current_price * (1 + expected_move_pct)
+            if signal == "BUY_CALL"
+            else current_price * (1 - expected_move_pct)
+            if signal == "BUY_PUT"
+            else current_price
+        )
+
+        return {
+            "status": "SUCCESS",
+            "signal": signal,
+            "direction": direction,
+            "confidence": float(confidence),
+            "probability_up": prob_up,
+            "probability_down": 1.0 - prob_up,
+            "validation_accuracy": validation_accuracy,
+            "expected_move_pct": float(expected_move_pct * 100.0),
+            "expected_price": float(expected_price),
+            "model": "RF + GradientBoosting + LogisticRegression ensemble",
+        }
+    except Exception as e:
+        return {
+            "status": "ERROR",
+            "message": str(e),
+            "signal": "WAIT",
+            "confidence": 0.0,
+        }
+
+
+def _option_trade(
+    option_type: str,
+    strike: float,
+    current_price: float,
+    target_underlying: float,
+    stop_underlying: float,
+    confidence: float,
+    pattern: str,
+    priority: str,
+    volatility: float,
+    ai_result: Dict,
+) -> Dict:
+    greeks_now = calculate_greeks(
+        current_price,
+        strike,
+        1 / 365,
+        sigma=volatility,
+        option_type=option_type.lower(),
+    )
+    greeks_target = calculate_greeks(
+        target_underlying,
+        strike,
+        1 / 365,
+        sigma=volatility,
+        option_type=option_type.lower(),
+    )
+    greeks_stop = calculate_greeks(
+        stop_underlying,
+        strike,
+        1 / 365,
+        sigma=volatility,
+        option_type=option_type.lower(),
+    )
+
+    entry = max(_safe_float(greeks_now.get("premium")), current_price * 0.005)
+    target = max(_safe_float(greeks_target.get("premium")), entry * 1.35)
+    stop = min(entry * 0.65, max(_safe_float(greeks_stop.get("premium")), entry * 0.35))
+    risk = max(entry - stop, 1e-9)
+    reward = max(target - entry, 0.0)
+
+    return {
+        "type": option_type.upper(),
+        "strike": float(strike),
+        "entry_price": float(entry),
+        "target_price": float(target),
+        "stop_loss": float(stop),
+        "target_underlying": float(target_underlying),
+        "stop_underlying": float(stop_underlying),
+        "confidence": float(confidence),
+        "pattern": pattern,
+        "priority": priority,
+        "risk_reward_ratio": float(reward / risk),
+        "ai_probability_up": ai_result.get("probability_up"),
+        "ai_expected_move_pct": ai_result.get("expected_move_pct"),
+        "technical_confirmation": f"AI confidence {confidence:.0f}%",
+    }
 
 def recommend_intraday_options(
     data: pd.DataFrame,
@@ -51,8 +279,8 @@ def recommend_intraday_options(
         
         # Determine technical bias
         price_above_sma20 = current_price > sma_20
-        rsi_bullish = rsi < 70 and rsi > 30
-        rsi_bearish = rsi > 30 and rsi < 70
+        volatility = _realized_volatility(closes)
+        ai_result = _predict_intraday_direction_ai(data, current_price, close_col)
         
         # Recommend strikes
         recommendation = {
@@ -67,134 +295,69 @@ def recommend_intraday_options(
             "rsi": float(rsi),
             "sma_10": float(sma_10),
             "sma_20": float(sma_20),
+            "ai_model": ai_result,
             "today_trades": []
         }
         
-        signal = pattern_analysis["signal"]
+        signal = ai_result.get("signal") if ai_result.get("status") == "SUCCESS" else pattern_analysis["signal"]
+        ai_confidence = float(ai_result.get("confidence", 0.0))
+        pattern_confidence = float(pattern_analysis.get("confidence", 0.0))
+        confidence = max(ai_confidence, pattern_confidence * 0.75)
+        atr = _safe_float(data.get("ATR", pd.Series(dtype=float)).iloc[-1] if "ATR" in data else current_price * 0.01, current_price * 0.01)
+        expected_move = max(abs(_safe_float(ai_result.get("expected_price"), current_price) - current_price), atr * 0.75)
+        atm_strike = _nearest_strike(current_price, strike_interval)
         
-        # ===== SIGNAL VALIDATION WITH TECHNICAL CONFIRMATION =====
+        # ===== AI ENSEMBLE SIGNAL WITH TECHNICAL CONTEXT =====
         
-        # Only give BUY_CALL if:
-        # 1. Pattern suggests bullish AND
-        # 2. Price is above SMA20 (in uptrend) AND
-        # 3. RSI is not overbought
         if signal == "BUY_CALL":
-            if price_above_sma20 and rsi < 70:
-                # Strong bullish setup
-                confidence = pattern_analysis["confidence"]
-                
-                # Find nearest ATM strike
-                atm_strike = round(current_price / strike_interval) * strike_interval
-                
-                # Primary: ATM Call
-                call_entry_price = current_price * 0.02  # Premium is typically 1-2% of strike
-                
-                recommendation["today_trades"].append({
-                    "type": "CALL",
-                    "strike": float(atm_strike),
-                    "entry_price": float(call_entry_price),
-                    "target_price": float(resistance),
-                    "stop_loss": float(support),
-                    "confidence": confidence,
-                    "pattern": pattern_analysis["current_pattern"],
-                    "priority": "PRIMARY",
-                    "upside_potential": float(((resistance - current_price) / current_price) * 100),
-                    "technical_confirmation": f"Price above SMA20, RSI={rsi:.1f}"
-                })
-                
-                # Secondary: OTM Call (higher risk, higher reward)
-                otm_strike = atm_strike + strike_interval
-                otm_entry = (call_entry_price * 0.6)  # OTM is cheaper
-                
-                recommendation["today_trades"].append({
-                    "type": "CALL",
-                    "strike": float(otm_strike),
-                    "entry_price": float(otm_entry),
-                    "target_price": float(resistance),
-                    "stop_loss": float(support),
-                    "confidence": confidence * 0.8,
-                    "pattern": pattern_analysis["current_pattern"],
-                    "priority": "SECONDARY",
-                    "upside_potential": float(((resistance - current_price) / current_price) * 100),
-                    "technical_confirmation": "Higher risk, higher reward"
-                })
-                
-                recommendation["signal"] = "BUY_CALL"
-                recommendation["overall_direction"] = "BULLISH"
-            else:
-                # Weak bullish signal - convert to WAIT
-                recommendation["signal"] = "WAIT"
-                recommendation["overall_direction"] = "NEUTRAL"
-                reason = []
-                if not price_above_sma20:
-                    reason.append("Price below SMA20")
-                if rsi >= 70:
-                    reason.append("RSI overbought")
-                recommendation["message"] = f"Pattern suggests CALL but: {', '.join(reason)}"
+            target_underlying = max(resistance, current_price + expected_move)
+            stop_underlying = min(support, current_price - expected_move * 0.65)
+            recommendation["today_trades"].append(_option_trade(
+                "CALL", atm_strike, current_price, target_underlying, stop_underlying,
+                confidence, pattern_analysis["current_pattern"], "AI PRIMARY",
+                volatility, ai_result,
+            ))
+            recommendation["today_trades"].append(_option_trade(
+                "CALL", atm_strike + strike_interval, current_price, target_underlying, stop_underlying,
+                confidence * 0.82, pattern_analysis["current_pattern"], "AI OTM",
+                volatility, ai_result,
+            ))
+            for trade in recommendation["today_trades"]:
+                trade["upside_potential"] = float(((target_underlying - current_price) / current_price) * 100)
+
+            recommendation["signal"] = "BUY_CALL"
+            recommendation["overall_direction"] = "BULLISH"
+            recommendation["message"] = "AI ensemble predicts bullish intraday option setup."
         
-        # Only give BUY_PUT if:
-        # 1. Pattern suggests bearish AND
-        # 2. Price is below SMA20 (in downtrend) AND
-        # 3. RSI is not oversold
         elif signal == "BUY_PUT":
-            if not price_above_sma20 and rsi > 30:
-                # Strong bearish setup
-                confidence = pattern_analysis["confidence"]
-                
-                # Find nearest ATM strike
-                atm_strike = round(current_price / strike_interval) * strike_interval
-                
-                # Primary: ATM Put
-                put_entry_price = current_price * 0.02  # Premium
-                
-                recommendation["today_trades"].append({
-                    "type": "PUT",
-                    "strike": float(atm_strike),
-                    "entry_price": float(put_entry_price),
-                    "target_price": float(support),
-                    "stop_loss": float(resistance),
-                    "confidence": confidence,
-                    "pattern": pattern_analysis["current_pattern"],
-                    "priority": "PRIMARY",
-                    "downside_potential": float(((current_price - support) / current_price) * 100),
-                    "technical_confirmation": f"Price below SMA20, RSI={rsi:.1f}"
-                })
-                
-                # Secondary: OTM Put
-                otm_strike = atm_strike - strike_interval if atm_strike > strike_interval else atm_strike
-                otm_entry = (put_entry_price * 0.6)  # OTM is cheaper
-                
-                recommendation["today_trades"].append({
-                    "type": "PUT",
-                    "strike": float(otm_strike),
-                    "entry_price": float(otm_entry),
-                    "target_price": float(support),
-                    "stop_loss": float(resistance),
-                    "confidence": confidence * 0.8,
-                    "pattern": pattern_analysis["current_pattern"],
-                    "priority": "SECONDARY",
-                    "downside_potential": float(((current_price - support) / current_price) * 100),
-                    "technical_confirmation": "Higher risk, higher reward"
-                })
-                
-                recommendation["signal"] = "BUY_PUT"
-                recommendation["overall_direction"] = "BEARISH"
-            else:
-                # Weak bearish signal - convert to WAIT
-                recommendation["signal"] = "WAIT"
-                recommendation["overall_direction"] = "NEUTRAL"
-                reason = []
-                if price_above_sma20:
-                    reason.append("Price above SMA20")
-                if rsi <= 30:
-                    reason.append("RSI oversold")
-                recommendation["message"] = f"Pattern suggests PUT but: {', '.join(reason)}"
+            target_underlying = min(support, current_price - expected_move)
+            stop_underlying = max(resistance, current_price + expected_move * 0.65)
+            otm_strike = max(strike_interval, atm_strike - strike_interval) if atm_strike > strike_interval else atm_strike
+            recommendation["today_trades"].append(_option_trade(
+                "PUT", atm_strike, current_price, target_underlying, stop_underlying,
+                confidence, pattern_analysis["current_pattern"], "AI PRIMARY",
+                volatility, ai_result,
+            ))
+            recommendation["today_trades"].append(_option_trade(
+                "PUT", otm_strike, current_price, target_underlying, stop_underlying,
+                confidence * 0.82, pattern_analysis["current_pattern"], "AI OTM",
+                volatility, ai_result,
+            ))
+            for trade in recommendation["today_trades"]:
+                trade["downside_potential"] = float(((current_price - target_underlying) / current_price) * 100)
+
+            recommendation["signal"] = "BUY_PUT"
+            recommendation["overall_direction"] = "BEARISH"
+            recommendation["message"] = "AI ensemble predicts bearish intraday option setup."
         
         # ===== NEUTRAL/WAIT =====
         else:
             recommendation["signal"] = "WAIT"
             recommendation["overall_direction"] = "NEUTRAL"
-            recommendation["message"] = "No clear pattern or technical confirmation. Consider waiting for better setup."
+            recommendation["message"] = ai_result.get(
+                "message",
+                "AI model does not see enough edge. Consider waiting for better setup."
+            )
         
         return recommendation
     

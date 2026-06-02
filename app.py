@@ -86,6 +86,51 @@ ASSETS = {
 
 INDEX_OPTION_ASSETS = ["NIFTY", "SENSEX", "BANKNIFTY"]
 
+STRIKE_INTERVALS = {
+    "MCXGOLD": 100.0,
+    "MCXSILVER": 100.0,
+    "MCXNATURALGAS": 5.0,
+    "MCXCRUDE": 50.0,
+    "MCXCOPPER": 5.0,
+    "MCXZINC": 1.0,
+    "MCXLEAD": 1.0,
+    "NIFTY": 50.0,
+    "SENSEX": 100.0,
+    "BANKNIFTY": 100.0,
+    "GC=F": 10.0,
+    "CL=F": 1.0,
+    "SI=F": 0.5,
+    "NG=F": 0.05,
+    "HG=F": 0.05,
+}
+
+
+def get_default_strike_interval(asset_key: str, current_price: float = None) -> float:
+    """Return an asset-appropriate strike step for options estimates."""
+    if asset_key in STRIKE_INTERVALS:
+        return STRIKE_INTERVALS[asset_key]
+    if current_price and current_price < 10:
+        return 0.05
+    if current_price and current_price < 100:
+        return 1.0
+    return 100.0
+
+
+def get_strike_input_step(strike_interval_value: float) -> float:
+    if strike_interval_value < 1:
+        return 0.01
+    if strike_interval_value < 10:
+        return 0.5
+    return 50.0
+
+
+def format_strike_value(value: float, currency_symbol: str) -> str:
+    try:
+        precision = 2 if abs(float(value)) < 100 else 0
+        return f"{currency_symbol}{float(value):,.{precision}f}"
+    except Exception:
+        return f"{currency_symbol}0.00"
+
 
 def _initialize_ws_client(asset_name: str, yf_ticker: str):
     if websocket is None:
@@ -215,7 +260,15 @@ with st.sidebar:
     # Option pricing parameters
     st.markdown("---")
     st.subheader("⚡ Options Parameters")
-    strike_interval = st.number_input("Strike Interval", value=100, step=50, min_value=1)
+    default_strike_interval = get_default_strike_interval(asset_name)
+    strike_interval = st.number_input(
+        "Strike Interval",
+        value=float(default_strike_interval),
+        step=float(get_strike_input_step(default_strike_interval)),
+        min_value=0.01,
+        format="%.2f",
+        key=f"strike_interval_{asset_name}",
+    )
     
     # Fixed for intraday trading
     days_to_expiry = 1  # Intraday expiry (same day)
@@ -452,6 +505,30 @@ def rebase_history_to_live_price(
     return rebased
 
 
+def scale_forecast_result_prices(
+    forecast_result: dict,
+    scale_factor: float,
+    display_current_price: float,
+) -> dict:
+    """Scale model forecast prices to a display contract price scale."""
+    if not forecast_result or scale_factor <= 0:
+        return forecast_result
+
+    scaled = forecast_result.copy()
+    scaled_rows = []
+    for row in forecast_result.get("rows", []):
+        scaled_row = row.copy()
+        if row.get("Forecast Expected Price") is not None:
+            scaled_row["Forecast Expected Price"] = float(row["Forecast Expected Price"]) * scale_factor
+        if row.get("Model Base Price") is not None:
+            scaled_row["Model Base Price"] = float(row["Model Base Price"]) * scale_factor
+        scaled_row["Current Price"] = float(display_current_price)
+        scaled_rows.append(scaled_row)
+
+    scaled["rows"] = scaled_rows
+    return scaled
+
+
 @st.cache_data(ttl=1, show_spinner=False)
 def get_forecast_sentiment(asset_label: str) -> dict:
     """Refresh commodity-news sentiment with the same 1-second cadence as quotes."""
@@ -523,6 +600,8 @@ global_quote = {}
 
 if asset_name.startswith("MCX"):
     mcx_quote = fetch_live_mcx_quote(asset_name) or {}
+    if mcx_quote.get("price") is not None:
+        data = rebase_history_to_live_price(data, float(mcx_quote["price"]), close_col)
     data = apply_live_mcx_quote(data, mcx_quote)
 elif asset_name in ["NIFTY", "SENSEX", "BANKNIFTY"]:
     nse_quote = fetch_live_nse_quote(asset_name) or {}
@@ -644,6 +723,7 @@ with tab1:
     
     # Get intraday options recommendation
     intraday_rec = recommend_intraday_options(data, current_price, strike_interval, close_col)
+    ai_model = intraday_rec.get("ai_model", {})
     
     # Get volume anomaly
     volume_anomaly = detect_volume_anomaly(data[volume_col] if volume_col else data["Close"], window=20)
@@ -758,7 +838,7 @@ with tab1:
         - Pattern: **{pattern_name}** ({pattern_conf:.0f}% confidence)
         
         **RECOMMENDATION:**
-        - **Strike Price**: {display_currency}{estimate_atm_strike(current_price, strike_interval):.0f} (ATM) or {display_currency}{estimate_atm_strike(current_price, strike_interval) + strike_interval:.0f} (OTM)
+        - **Strike Price**: {format_strike_value(estimate_atm_strike(current_price, strike_interval), display_currency)} (ATM) or {format_strike_value(estimate_atm_strike(current_price, strike_interval) + strike_interval, display_currency)} (OTM)
         - **Expected Target**: {display_currency}{sr_levels['resistance']:.2f}
         - **Stop Loss**: {display_currency}{sr_levels['support']:.2f}
         - **Trading Style**: Intraday only (same-day exit recommended)
@@ -773,7 +853,7 @@ with tab1:
         - Pattern: **{pattern_name}** ({pattern_conf:.0f}% confidence)
         
         **RECOMMENDATION:**
-        - **Strike Price**: {display_currency}{estimate_atm_strike(current_price, strike_interval):.0f} (ATM) or {display_currency}{estimate_atm_strike(current_price, strike_interval) - strike_interval:.0f} (OTM)
+        - **Strike Price**: {format_strike_value(estimate_atm_strike(current_price, strike_interval), display_currency)} (ATM) or {format_strike_value(max(strike_interval, estimate_atm_strike(current_price, strike_interval) - strike_interval), display_currency)} (OTM)
         - **Expected Target**: {display_currency}{sr_levels['support']:.2f}
         - **Stop Loss**: {display_currency}{sr_levels['resistance']:.2f}
         - **Trading Style**: Intraday only (same-day exit recommended)
@@ -947,14 +1027,25 @@ with tab5:
         st.metric("Pattern", pattern_result["current_pattern"], delta=f"{pattern_result['confidence']:.0f}% {pattern_emoji}")
     
     with col2:
-        signal_delta = "→" if pattern_result["signal"] != "HOLD" else "—"
-        st.metric("Signal", pattern_result["signal"].replace("_", " "), delta=signal_delta)
+        signal_delta = "AI" if ai_model.get("status") == "SUCCESS" else "Rules"
+        st.metric("Signal", intraday_rec.get("signal", "WAIT").replace("_", " "), delta=signal_delta)
     
     with col3:
         st.metric("Support", f"{display_currency}{sr_levels['support']:.2f}", delta=f"↓ {abs(sr_levels['support'] - current_price):.2f}")
     
     with col4:
         st.metric("Resistance", f"{display_currency}{sr_levels['resistance']:.2f}", delta=f"↑ {sr_levels['resistance'] - current_price:.2f}")
+
+    if ai_model:
+        ai_col1, ai_col2, ai_col3, ai_col4 = st.columns(4)
+        with ai_col1:
+            st.metric("AI Confidence", f"{ai_model.get('confidence', 0):.0f}%")
+        with ai_col2:
+            st.metric("CALL Probability", f"{ai_model.get('probability_up', 0) * 100:.1f}%")
+        with ai_col3:
+            st.metric("PUT Probability", f"{ai_model.get('probability_down', 0) * 100:.1f}%")
+        with ai_col4:
+            st.metric("Expected Move", f"{ai_model.get('expected_move_pct', 0):.2f}%")
     
     st.divider()
     
@@ -976,13 +1067,15 @@ with tab5:
             
             with col2:
                 st.markdown(f"""
-                **Strike Price:** ₹{trade['strike']:.0f}
+                **Strike Price:** {format_strike_value(trade['strike'], display_currency)}
                 
-                **Entry Price:** ₹{trade['entry_price']:.2f}
+                **Option Entry:** {format_price_dynamic(trade['entry_price'], display_currency)}
                 
-                **Target:** ₹{trade['target_price']:.2f} | **Stop Loss:** ₹{trade['stop_loss']:.2f}
+                **Option Target:** {format_price_dynamic(trade['target_price'], display_currency)} | **Option Stop:** {format_price_dynamic(trade['stop_loss'], display_currency)}
+
+                **Underlying Target:** {format_price_dynamic(trade.get('target_underlying', current_price), display_currency)} | **Underlying Stop:** {format_price_dynamic(trade.get('stop_underlying', current_price), display_currency)}
                 
-                **Pattern:** {trade['pattern']}
+                **Model:** {trade.get('technical_confirmation', 'AI + technicals')} | **Pattern:** {trade['pattern']}
                 """)
             
             with col3:
@@ -994,6 +1087,8 @@ with tab5:
                     st.metric("Potential", f"{potential:+.1f}%", delta=f"{potential:+.1f}%")
                 
                 st.metric("Confidence", f"{trade['confidence']:.0f}%")
+                if trade.get("risk_reward_ratio") is not None:
+                    st.metric("R:R", f"{trade['risk_reward_ratio']:.2f}")
             
             st.divider()
     else:
@@ -1115,27 +1210,25 @@ def render_target_price_forecast():
 
         forecast_close_col = "Close" if "Close" in forecast_history.columns else "Adj Close"
         forecast_volume_col = "Volume" if "Volume" in forecast_history.columns else None
+        raw_model_base_price = float(forecast_history[forecast_close_col].iloc[-1])
 
         live_quote = get_forecast_live_quote(asset_key, asset_yf_ticker)
         live_price = (
             float(live_quote["price"])
             if live_quote and live_quote.get("price") is not None
-            else float(forecast_history[forecast_close_col].iloc[-1])
+            else raw_model_base_price
         )
+        model_base_price = raw_model_base_price
+        price_scale_factor = 1.0
 
         if asset_key.startswith("MCX"):
-            forecast_history = rebase_history_to_live_price(
-                forecast_history,
-                live_price,
-                forecast_close_col,
-            )
-            forecast_history = apply_live_mcx_quote(forecast_history, live_quote)
             forecast_currency = "₹"
+            if live_quote and live_quote.get("price") is not None and raw_model_base_price > 0:
+                price_scale_factor = live_price / raw_model_base_price
+                model_base_price = raw_model_base_price * price_scale_factor
         elif asset_key in ["NIFTY", "SENSEX", "BANKNIFTY"]:
-            forecast_history = apply_live_nse_quote(forecast_history, live_quote)
             forecast_currency = "₹"
         else:
-            forecast_history = apply_live_global_quote(forecast_history, live_quote)
             forecast_currency = asset_currency
 
         forecast_history = add_forecast_indicators(forecast_history, forecast_close_col)
@@ -1143,12 +1236,18 @@ def render_target_price_forecast():
 
         forecast_result = build_target_price_forecast(
             forecast_history,
-            live_price,
+            raw_model_base_price,
             close_col=forecast_close_col,
             volume_col=forecast_volume_col,
             sentiment_data=sentiment_for_forecast,
             intervals=FORECAST_INTERVALS,
         )
+        if asset_key.startswith("MCX") and price_scale_factor != 1.0:
+            forecast_result = scale_forecast_result_prices(
+                forecast_result,
+                price_scale_factor,
+                live_price,
+            )
 
         if not forecast_result.get("rows"):
             status_rows.append({
@@ -1160,8 +1259,11 @@ def render_target_price_forecast():
         summary_row = {
             "Instrument": asset_label,
             "Live Price": format_forecast_price(live_price, forecast_currency),
+            "Model Base": format_forecast_price(model_base_price, forecast_currency),
             "Bias": forecast_result.get("signal", "NEUTRAL"),
             "Confidence": f"{forecast_result.get('confidence', 0):.0f}%",
+            "AI Model": forecast_result.get("model", "AI ensemble"),
+            "Price Scale": "MCX INR" if asset_key.startswith("MCX") and price_scale_factor != 1.0 else forecast_currency,
             "Pattern": forecast_result.get("pattern", {}).get("current_pattern", "NO_PATTERN"),
             "Volume": forecast_result.get("volume", {}).get("anomaly_type", "UNAVAILABLE"),
             "Open Interest": forecast_result.get("open_interest", {}).get("oi_trend", "UNAVAILABLE"),
@@ -1184,9 +1286,12 @@ def render_target_price_forecast():
         base_columns = [
             "Instrument",
             "Live Price",
+            "Model Base",
             *interval_columns,
             "Bias",
             "Confidence",
+            "AI Model",
+            "Price Scale",
             "Pattern",
             "Volume",
             "Open Interest",
@@ -1202,9 +1307,9 @@ def render_target_price_forecast():
         st.dataframe(pd.DataFrame(status_rows), width="stretch", hide_index=True)
 
     st.info(
-        "The model checks candle-pattern direction, support/resistance, recent momentum, "
-        "volume spikes, available open interest fields, and instrument news sentiment. "
-        "Open interest is marked unavailable when the upstream feed does not provide it."
+        "Forecast columns are generated by a local AI ensemble trained on each instrument's candle history "
+        "(Random Forest, Extra Trees, Gradient Boosting, Ridge, and ElasticNet). MCX commodity forecasts are shown on the "
+        "official MCX rupee contract scale; the model still predicts from candle movement rather than copying the live price."
     )
 
 
@@ -1217,8 +1322,8 @@ def render_live_target_price_forecast():
 with tab7:
     st.markdown("## 🎯 Fixed-Interval Target Price Forecast")
     st.caption(
-        "Live instrument price beside expected target prices for 15, 30, 45 minutes, "
-        "1 hour, and 2-5 hours. Forecasts refresh in the background when the sidebar toggle is enabled."
+        "AI-predicted target prices for 15, 30, 45 minutes, 1 hour, and 2-5 hours. "
+        "Live price is shown beside the model base price for comparison."
     )
 
     if target_forecast_refresh:

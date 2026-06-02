@@ -97,10 +97,16 @@ def estimate_atm_strike(current_price: float, strike_interval: float = None) -> 
     Returns:
         Nearest ATM strike price
     """
+    if current_price <= 0:
+        return 0.0
+
     if strike_interval is None:
         strike_interval = round(current_price / 10) * 5 or 100
+    if strike_interval <= 0:
+        return float(current_price)
     
-    return round(current_price / strike_interval) * strike_interval
+    atm_strike = round(current_price / strike_interval) * strike_interval
+    return float(max(strike_interval, atm_strike))
 
 
 def calculate_option_premium_percentage(premium: float, current_price: float) -> float:
