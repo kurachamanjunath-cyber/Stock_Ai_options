@@ -1,5 +1,6 @@
 """Live global futures and options data fetching."""
 import html
+import os
 import re
 import random
 from io import StringIO
@@ -54,6 +55,18 @@ class GlobalLiveData:
         except Exception:
             return None
 
+    @staticmethod
+    def _browser_launch_options(browser_name: str) -> Dict:
+        """Return launch options that work in hosted Linux containers."""
+        options = {"headless": True}
+        if browser_name == "chromium":
+            options["args"] = [
+                "--disable-dev-shm-usage",
+                "--disable-gpu",
+                "--no-sandbox",
+            ]
+        return options
+
     def _get_investing_html(self) -> Optional[str]:
         """Fetch and briefly cache the Investing.com commodities page using Playwright."""
         now = time.time()
@@ -61,18 +74,19 @@ class GlobalLiveData:
             return self.page_cache
 
         # Try Playwright first (real browser, best for Cloudflare)
-        if HAS_PLAYWRIGHT:
-            # Try Firefox first (better anti-bot evasion), then Chromium
+        if HAS_PLAYWRIGHT and os.getenv("INVESTING_DISABLE_PLAYWRIGHT", "").lower() not in {"1", "true", "yes"}:
+            # Render deployments usually install Chromium only, so prefer it first.
             browsers_to_try = [
-                ('firefox', lambda p: p.firefox),
                 ('chromium', lambda p: p.chromium),
+                ('firefox', lambda p: p.firefox),
             ]
             
             for browser_name, browser_getter in browsers_to_try:
+                browser = None
                 try:
                     with sync_playwright() as p:
                         browser_obj = browser_getter(p)
-                        browser = browser_obj.launch(headless=True)
+                        browser = browser_obj.launch(**self._browser_launch_options(browser_name))
                         context = browser.new_context(
                             user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:126.0) Gecko/20100101 Firefox/126.0",
                             viewport={"width": 1920, "height": 1080},
@@ -88,7 +102,6 @@ class GlobalLiveData:
                             page.wait_for_timeout(2000)
                             
                             html_content = page.content()
-                            browser.close()
                             
                             if html_content and len(html_content) > 1000:
                                 self.page_cache = html_content
@@ -96,11 +109,15 @@ class GlobalLiveData:
                                 print(f"✓ Fetched from Investing.com using {browser_name.upper()}")
                                 return self.page_cache
                         except Exception as page_error:
-                            browser.close()
+                            print(f"[Investing.com] {browser_name} page fetch failed: {str(page_error)[:100]}")
                             # Try next browser
                             continue
+                        finally:
+                            if browser:
+                                browser.close()
                             
                 except Exception as e:
+                    print(f"[Investing.com] {browser_name} browser unavailable: {str(e)[:100]}")
                     # Try next browser
                     continue
                     
@@ -118,7 +135,7 @@ class GlobalLiveData:
             "User-Agent": user_agent,
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,image/apng,*/*;q=0.8",
             "Accept-Language": "en-IN,en;q=0.9,en;q=0.8",
-            "Accept-Encoding": "gzip, deflate, br",
+            "Accept-Encoding": "gzip, deflate",
             "DNT": "1",
             "Connection": "keep-alive",
             "Upgrade-Insecure-Requests": "1",
