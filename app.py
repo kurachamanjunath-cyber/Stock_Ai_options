@@ -638,6 +638,114 @@ def format_forecast_price(value: float, currency_symbol: str) -> str:
         return f"{currency_symbol}0.00"
 
 
+def build_option_premium_forecast(
+    history: pd.DataFrame,
+    current_price: float,
+    strike_interval: float,
+    forecast_result: dict,
+    close_col: str = "Close",
+) -> dict:
+    """Estimate option premium levels for the selected instrument based on forecasted move."""
+    if history.empty or current_price <= 0 or not forecast_result.get("rows"):
+        return {}
+
+    predicted_row = next(
+        (row for row in forecast_result["rows"] if row["Interval"] == "1 hr"),
+        forecast_result["rows"][-1],
+    )
+    predicted_price = float(predicted_row.get("Forecast Expected Price", current_price))
+    expected_move_pct = ((predicted_price - current_price) / current_price) if current_price else 0.0
+    signal = "BUY_CALL" if expected_move_pct > 0 else "BUY_PUT" if expected_move_pct < 0 else "WAIT"
+    atm_strike = estimate_atm_strike(current_price, strike_interval)
+
+    historical_returns = history[close_col].astype(float).pct_change().dropna()
+    volatility = float(
+        np.clip(
+            historical_returns.std() * np.sqrt(252) if not historical_returns.empty else 0.22,
+            0.18,
+            1.2,
+        )
+    )
+    time_to_expiry = max(1 / 365.0, 1 / 365.0)
+
+    call_greeks = calculate_greeks(
+        current_price,
+        atm_strike,
+        time_to_expiry,
+        sigma=volatility,
+        option_type="call",
+    )
+    put_greeks = calculate_greeks(
+        current_price,
+        atm_strike,
+        time_to_expiry,
+        sigma=volatility,
+        option_type="put",
+    )
+
+    call_breakeven = calculate_breakeven_points(call_greeks.get("premium", 0.0), atm_strike, "call")
+    put_breakeven = calculate_breakeven_points(put_greeks.get("premium", 0.0), atm_strike, "put")
+
+    expected_move = abs(predicted_price - current_price)
+    target_underlying = current_price + expected_move if signal == "BUY_CALL" else current_price - expected_move
+    stop_underlying = current_price - expected_move * 0.35 if signal == "BUY_CALL" else current_price + expected_move * 0.35
+    option_type = "call" if signal == "BUY_CALL" else "put"
+
+    greeks_target = calculate_greeks(
+        target_underlying,
+        atm_strike,
+        time_to_expiry,
+        sigma=volatility,
+        option_type=option_type,
+    )
+    greeks_stop = calculate_greeks(
+        stop_underlying,
+        atm_strike,
+        time_to_expiry,
+        sigma=volatility,
+        option_type=option_type,
+    )
+
+    entry_price = max(
+        call_greeks["premium"] if option_type == "call" else put_greeks["premium"],
+        current_price * 0.005,
+    )
+    target_price = max(greeks_target.get("premium", 0.0), entry_price * 1.35)
+    stop_price = min(entry_price * 0.65, max(greeks_stop.get("premium", 0.0), entry_price * 0.35))
+    risk_reward = (target_price - entry_price) / max(entry_price - stop_price, 1e-9)
+
+    return {
+        "signal": signal,
+        "forecast_confidence": float(forecast_result.get("confidence", 0.0)),
+        "forecast_move_pct": float(expected_move_pct * 100.0),
+        "atm_strike": float(atm_strike),
+        "volatility": float(volatility * 100.0),
+        "recommended_trade": {
+            "entry_price": float(entry_price),
+            "target_price": float(target_price),
+            "stop_loss": float(stop_price),
+            "risk_reward_ratio": float(risk_reward),
+            "option_type": option_type.upper(),
+        },
+        "call": {
+            "premium": float(call_greeks.get("premium", 0.0)),
+            "delta": float(call_greeks.get("delta", 0.0)),
+            "gamma": float(call_greeks.get("gamma", 0.0)),
+            "theta": float(call_greeks.get("theta", 0.0)),
+            "vega": float(call_greeks.get("vega", 0.0)),
+            "breakeven": float(call_breakeven.get("breakeven", 0.0)),
+        },
+        "put": {
+            "premium": float(put_greeks.get("premium", 0.0)),
+            "delta": float(put_greeks.get("delta", 0.0)),
+            "gamma": float(put_greeks.get("gamma", 0.0)),
+            "theta": float(put_greeks.get("theta", 0.0)),
+            "vega": float(put_greeks.get("vega", 0.0)),
+            "breakeven": float(put_breakeven.get("breakeven", 0.0)),
+        },
+    }
+
+
 def format_price_dynamic(value: float, currency_symbol: str) -> str:
     """Format prices with higher precision for small-dollar instruments.
 
@@ -1275,6 +1383,7 @@ def render_target_price_forecast(asset_keys=None):
 
     forecast_rows = []
     status_rows = []
+    option_forecast_rows = []
 
     with st.spinner("Refreshing target forecast..."):
         if len(asset_keys) > 1:
@@ -1350,6 +1459,17 @@ def render_target_price_forecast(asset_keys=None):
                     live_price,
                 )
                 forecast_current_price = live_price
+
+            if len(asset_keys) == 1:
+                option_forecast = build_option_premium_forecast(
+                    forecast_history,
+                    forecast_current_price,
+                    strike_interval,
+                    forecast_result,
+                    close_col=forecast_close_col,
+                )
+                if option_forecast:
+                    option_forecast_rows.append(option_forecast)
 
             if not forecast_result.get("rows"):
                 status_rows.append({
@@ -1431,6 +1551,50 @@ def render_target_price_forecast(asset_keys=None):
         display_columns = [col for col in base_columns if col in forecast_df.columns]
         st.dataframe(forecast_df[display_columns], width="stretch", hide_index=True)
         st.caption(f"Last updated: {datetime.now().strftime('%H:%M:%S')}")
+
+    if option_forecast_rows:
+        option_forecast = option_forecast_rows[0]
+        st.subheader("💵 Estimated Option Premium Forecast")
+        st.markdown(
+            f"Based on the forecasted move for {option_forecast.get('signal', 'WAIT')} and ATM strike {format_price_dynamic(option_forecast['atm_strike'], forecast_currency)}, "
+            f"the model estimates option premiums, Greeks, and a recommended premium entry/target setup."
+        )
+        option_df = pd.DataFrame([
+            {
+                "Option": "CALL",
+                "ATM Strike": format_price_dynamic(option_forecast["atm_strike"], forecast_currency),
+                "Premium": format_forecast_price(option_forecast["call"]["premium"], forecast_currency),
+                "Delta": f"{option_forecast['call']['delta']:.3f}",
+                "Gamma": f"{option_forecast['call']['gamma']:.5f}",
+                "Theta": f"{option_forecast['call']['theta']:.5f}",
+                "Vega": f"{option_forecast['call']['vega']:.3f}",
+                "Breakeven": format_price_dynamic(option_forecast['call']['breakeven'], forecast_currency),
+            },
+            {
+                "Option": "PUT",
+                "ATM Strike": format_price_dynamic(option_forecast["atm_strike"], forecast_currency),
+                "Premium": format_forecast_price(option_forecast["put"]["premium"], forecast_currency),
+                "Delta": f"{option_forecast['put']['delta']:.3f}",
+                "Gamma": f"{option_forecast['put']['gamma']:.5f}",
+                "Theta": f"{option_forecast['put']['theta']:.5f}",
+                "Vega": f"{option_forecast['put']['vega']:.3f}",
+                "Breakeven": format_price_dynamic(option_forecast['put']['breakeven'], forecast_currency),
+            },
+        ])
+        st.dataframe(option_df, width="stretch", hide_index=True)
+
+        st.markdown(
+            f"**Recommended Option Trade:** {option_forecast['recommended_trade']['option_type']} | "
+            f"Entry Premium: {format_forecast_price(option_forecast['recommended_trade']['entry_price'], forecast_currency)} | "
+            f"Target Premium: {format_forecast_price(option_forecast['recommended_trade']['target_price'], forecast_currency)} | "
+            f"Stop Loss: {format_forecast_price(option_forecast['recommended_trade']['stop_loss'], forecast_currency)} | "
+            f"R:R: {option_forecast['recommended_trade']['risk_reward_ratio']:.2f}"
+        )
+        st.info(
+            f"Forecast confidence: {option_forecast['forecast_confidence']:.0f}% | "
+            f"Expected move: {option_forecast['forecast_move_pct']:.2f}% | "
+            f"Volatility: {option_forecast['volatility']:.2f}%"
+        )
 
     if status_rows:
         st.warning("Some instrument forecasts could not be generated from the current data source.")

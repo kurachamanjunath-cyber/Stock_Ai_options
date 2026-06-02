@@ -115,6 +115,24 @@ def _open_interest_bias(data: pd.DataFrame) -> Tuple[float, Dict]:
     return _clip(oi_momentum / 100.0, -1.0, 1.0) * 0.0005, oi_result
 
 
+def _support_resistance_bias(support_resistance: Dict, close_price: float) -> float:
+    if close_price <= 0 or not support_resistance:
+        return 0.0
+
+    support = _safe_float(support_resistance.get("support"), close_price)
+    resistance = _safe_float(support_resistance.get("resistance"), close_price)
+    if support <= 0 or resistance <= 0 or support >= resistance:
+        return 0.0
+
+    if close_price < support:
+        return 0.00125
+    if close_price > resistance:
+        return -0.00125
+
+    midpoint = (support + resistance) / 2.0
+    return _clip((midpoint - close_price) / close_price * 0.002, -0.0015, 0.0015)
+
+
 def _feature_frame(data: pd.DataFrame, close_col: str) -> pd.DataFrame:
     close = data[close_col].astype(float)
     high = data["High"].astype(float)
@@ -131,6 +149,12 @@ def _feature_frame(data: pd.DataFrame, close_col: str) -> pd.DataFrame:
     features["body_pct"] = (close - open_price) / close.replace(0, np.nan)
     features["upper_wick_pct"] = (high - np.maximum(open_price, close)) / close.replace(0, np.nan)
     features["lower_wick_pct"] = (np.minimum(open_price, close) - low) / close.replace(0, np.nan)
+    features["open_close_gap"] = (open_price - close) / close.replace(0, np.nan)
+    features["range_volatility"] = features["range_pct"].rolling(4).std().fillna(0)
+    features["volume_volatility"] = volume.pct_change().rolling(4).std().fillna(0)
+    features["hour_of_day"] = data.index.hour / 23.0
+    features["minute_of_hour"] = data.index.minute / 59.0
+    features["day_of_week"] = data.index.dayofweek / 6.0
     features["sma_10_gap"] = (close - data.get("SMA_10", close.rolling(10).mean())) / close.replace(0, np.nan)
     features["sma_20_gap"] = (close - data.get("SMA_20", close.rolling(20).mean())) / close.replace(0, np.nan)
     features["sma_spread"] = (
@@ -187,28 +211,40 @@ def _ai_forecast_interval(
         latest_scaled = scaler.transform(latest)
 
         models = [
-            RandomForestRegressor(n_estimators=180, max_depth=8, min_samples_leaf=3, random_state=42),
-            ExtraTreesRegressor(n_estimators=180, max_depth=8, min_samples_leaf=3, random_state=42),
-            GradientBoostingRegressor(n_estimators=140, learning_rate=0.045, max_depth=3, random_state=42),
+            RandomForestRegressor(n_estimators=220, max_depth=10, min_samples_leaf=3, random_state=42),
+            ExtraTreesRegressor(n_estimators=220, max_depth=10, min_samples_leaf=3, random_state=42),
+            GradientBoostingRegressor(n_estimators=180, learning_rate=0.04, max_depth=4, random_state=42),
             Ridge(alpha=1.0),
-            ElasticNet(alpha=0.0005, l1_ratio=0.2, random_state=42),
+            ElasticNet(alpha=0.0005, l1_ratio=0.25, random_state=42),
         ]
 
         preds = []
+        weights = []
         scores = []
         for model in models:
             model.fit(x_train_scaled, y_train)
-            preds.append(float(model.predict(latest_scaled)[0]))
+            model_pred = float(model.predict(latest_scaled)[0])
+            preds.append(model_pred)
             if len(x_valid):
                 valid_pred = model.predict(x_valid_scaled)
                 mae = float(np.mean(np.abs(valid_pred - y_valid.values)))
                 baseline = float(np.mean(np.abs(y_valid.values))) or 1e-9
-                scores.append(_clip(1.0 - (mae / baseline), 0.0, 1.0))
+                score = _clip(1.0 - (mae / baseline), 0.0, 1.0)
+                weights.append(score + 0.05)
+                scores.append(score)
+            else:
+                weights.append(0.5)
 
-        pred_return = float(np.median(preds))
+        pred_return = float(
+            np.average(preds, weights=weights) if sum(weights) > 0 else np.median(preds)
+        )
         dispersion = float(np.std(preds))
         validation_score = float(np.mean(scores)) if scores else 0.45
-        confidence = _clip((validation_score * 70.0) + max(0.0, 30.0 - dispersion * 2000.0), 5.0, 100.0)
+        confidence = _clip(
+            (validation_score * 70.0) + max(0.0, 30.0 - dispersion * 1500.0),
+            5.0,
+            100.0,
+        )
         price = float(fallback_price * (1.0 + pred_return))
 
         return {
@@ -395,6 +431,8 @@ def build_target_price_forecast(
             if backtest_results else 0.0
         )
 
+        support_bias = _support_resistance_bias(support_resistance, model_base_price)
+
         if volume_col and volume_col in clean.columns:
             volume = detect_volume_anomaly(clean[volume_col].fillna(0), window=20)
         else:
@@ -426,7 +464,7 @@ def build_target_price_forecast(
         confidences = []
         for label, minutes in intervals:
             horizon_steps = max(1, round(minutes / 5))
-            fallback_price = model_base_price * (1.0 + base_drift * max(minutes / 15.0, 1.0))
+            fallback_price = model_base_price * (1.0 + (base_drift + support_bias) * max(minutes / 15.0, 1.0))
             ai_result = _ai_forecast_interval(clean, close_col, horizon_steps, fallback_price)
             expected_price = _safe_float(ai_result.get("price"), fallback_price)
             expected_price = float(expected_price * (1.0 + bias_adjustment))
@@ -453,7 +491,14 @@ def build_target_price_forecast(
                 }
             )
 
-        confidence = _clip(float(np.mean(confidences)) if confidences else 0.0, 5.0, 100.0)
+        confidence = _clip(
+            float(np.mean(confidences)) if confidences else 0.0
+            + (average_direction_accuracy * 18.0)
+            + min(volume_score, 100.0) * 0.05
+            + min(_safe_float(pattern.get("confidence", 0.0)), 100.0) * 0.08,
+            5.0,
+            100.0,
+        )
         final_change = rows[-1]["Expected Change %"] if rows else 0.0
         if final_change > 0.05:
             signal = "BULLISH"
