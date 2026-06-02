@@ -208,7 +208,7 @@ def _ai_forecast_interval(
         pred_return = float(np.median(preds))
         dispersion = float(np.std(preds))
         validation_score = float(np.mean(scores)) if scores else 0.45
-        confidence = _clip((validation_score * 70.0) + max(0.0, 30.0 - dispersion * 2000.0), 5.0, 95.0)
+        confidence = _clip((validation_score * 70.0) + max(0.0, 30.0 - dispersion * 2000.0), 5.0, 100.0)
         price = float(fallback_price * (1.0 + pred_return))
 
         return {
@@ -280,6 +280,56 @@ def _backtest_interval(
         "error": actual_return - pred_return,
         "abs_error": abs(actual_return - pred_return),
         "direction_correct": direction_correct,
+    }
+
+
+def _evaluate_completed_forecast(
+    clean: pd.DataFrame,
+    close_col: str,
+    horizon_steps: int,
+) -> Optional[Dict]:
+    """Evaluate the most recent completed forecast horizon using live-history data."""
+    if len(clean) < horizon_steps + 10:
+        return None
+
+    backtest_pos = len(clean) - horizon_steps - 1
+    if backtest_pos < 0:
+        return None
+
+    forecast_history = clean.iloc[: backtest_pos + 1].copy()
+    if forecast_history.empty or len(forecast_history) < 30:
+        return None
+
+    model_base_price = _latest(forecast_history[close_col])
+    if model_base_price <= 0:
+        return None
+
+    ai_result = _ai_forecast_interval(
+        forecast_history,
+        close_col,
+        horizon_steps,
+        fallback_price=model_base_price,
+    )
+
+    predicted_price = _safe_float(ai_result.get("price"), model_base_price)
+    actual_price = _safe_float(clean[close_col].iloc[backtest_pos + horizon_steps])
+    if predicted_price > model_base_price:
+        met = actual_price >= predicted_price
+    elif predicted_price < model_base_price:
+        met = actual_price <= predicted_price
+    else:
+        met = abs(actual_price - predicted_price) <= max(0.001, model_base_price * 0.002)
+
+    return {
+        "Interval": f"{horizon_steps * 5} mins" if horizon_steps < 12 else f"{horizon_steps // 12} hr",
+        "Forecast Price": float(predicted_price),
+        "Actual Price": float(actual_price),
+        "Model Base": float(model_base_price),
+        "Target Met": met,
+        "Forecast Change %": float((predicted_price - model_base_price) / model_base_price * 100.0),
+        "Actual Change %": float((actual_price - model_base_price) / model_base_price * 100.0),
+        "Model": ai_result.get("model", "AI ensemble"),
+        "Confidence": float(ai_result.get("confidence", 0.0)),
     }
 
 
@@ -403,7 +453,7 @@ def build_target_price_forecast(
                 }
             )
 
-        confidence = _clip(float(np.mean(confidences)) if confidences else 0.0, 5.0, 95.0)
+        confidence = _clip(float(np.mean(confidences)) if confidences else 0.0, 5.0, 100.0)
         final_change = rows[-1]["Expected Change %"] if rows else 0.0
         if final_change > 0.05:
             signal = "BULLISH"
@@ -411,6 +461,13 @@ def build_target_price_forecast(
             signal = "BEARISH"
         else:
             signal = "NEUTRAL"
+
+        completed_outcomes = []
+        for _, minutes in intervals:
+            horizon_steps = max(1, round(minutes / 5))
+            completed = _evaluate_completed_forecast(clean, close_col, horizon_steps)
+            if completed is not None:
+                completed_outcomes.append(completed)
 
         return {
             "rows": rows,
@@ -430,6 +487,7 @@ def build_target_price_forecast(
                 "tested_intervals": len(backtest_results),
                 "intervals": backtest_results,
             },
+            "completed_outcomes": completed_outcomes,
         }
 
     except Exception as exc:

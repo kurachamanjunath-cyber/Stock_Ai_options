@@ -565,6 +565,21 @@ def scale_forecast_result_prices(
         scaled_rows.append(scaled_row)
 
     scaled["rows"] = scaled_rows
+
+    completed_outcomes = []
+    for outcome in forecast_result.get("completed_outcomes", []):
+        scaled_outcome = outcome.copy()
+        if outcome.get("Forecast Price") is not None:
+            scaled_outcome["Forecast Price"] = float(outcome["Forecast Price"]) * scale_factor
+        if outcome.get("Actual Price") is not None:
+            scaled_outcome["Actual Price"] = float(outcome["Actual Price"]) * scale_factor
+        if outcome.get("Model Base") is not None:
+            scaled_outcome["Model Base"] = float(outcome["Model Base"]) * scale_factor
+        completed_outcomes.append(scaled_outcome)
+
+    if completed_outcomes:
+        scaled["completed_outcomes"] = completed_outcomes
+
     return scaled
 
 
@@ -1261,110 +1276,136 @@ def render_target_price_forecast(asset_keys=None):
     forecast_rows = []
     status_rows = []
 
-    if len(asset_keys) > 1:
-        st.info(
-            "🎯 Forecasts use a combined AI model that ingests historical candles, live market prices, and live news sentiment to generate target price expectations for the selected instruments."
-        )
-    else:
-        current_label = TARGET_FORECAST_ASSETS.get(asset_keys[0], (asset_keys[0], currency, yf_ticker))[0]
-        st.info(
-            f"🎯 Forecasts use a combined AI model that ingests historical candles, live market prices, and live news sentiment to generate a quick target price forecast for {current_label}."
-        )
-
-    for asset_key in asset_keys:
-        if asset_key not in TARGET_FORECAST_ASSETS:
-            status_rows.append({
-                "Instrument": asset_key,
-                "Status": "Asset not configured for forecast",
-            })
-            continue
-
-        asset_label, asset_currency, asset_yf_ticker = TARGET_FORECAST_ASSETS[asset_key]
-        forecast_history = fetch_forecast_history(asset_yf_ticker, asset_key)
-        if forecast_history.empty:
-            status_rows.append({
-                "Instrument": asset_label,
-                "Status": "No candle history available",
-            })
-            continue
-
-        forecast_close_col = "Close" if "Close" in forecast_history.columns else "Adj Close"
-        forecast_volume_col = "Volume" if "Volume" in forecast_history.columns else None
-        raw_model_base_price = float(forecast_history[forecast_close_col].iloc[-1])
-
-        live_quote = get_forecast_live_quote(asset_key, asset_yf_ticker)
-        live_price = (
-            float(live_quote["price"])
-            if live_quote and live_quote.get("price") is not None
-            else raw_model_base_price
-        )
-        model_base_price = raw_model_base_price
-        price_scale_factor = 1.0
-
-        if asset_key.startswith("MCX"):
-            forecast_currency = "₹"
-            if live_quote and live_quote.get("price") is not None and raw_model_base_price > 0:
-                price_scale_factor = live_price / raw_model_base_price
-                model_base_price = raw_model_base_price * price_scale_factor
-        elif asset_key in ["NIFTY", "SENSEX", "BANKNIFTY"]:
-            forecast_currency = "₹"
+    with st.spinner("Refreshing target forecast..."):
+        if len(asset_keys) > 1:
+            st.info(
+                "🎯 Forecasts use a combined AI model that ingests historical candles, live market prices, and live news sentiment to generate target price expectations for the selected instruments."
+            )
         else:
-            forecast_currency = asset_currency
-
-        forecast_history = apply_live_forecast_quote(forecast_history, asset_key, live_quote)
-        forecast_history = add_forecast_indicators(forecast_history, forecast_close_col)
-        sentiment_for_forecast = get_live_forecast_sentiment(asset_key, asset_label)
-
-        forecast_current_price = raw_model_base_price
-        if not asset_key.startswith("MCX") and live_quote and live_quote.get("price") is not None:
-            forecast_current_price = live_price
-
-        forecast_result = cached_build_target_price_forecast(
-            forecast_history,
-            forecast_current_price,
-            close_col=forecast_close_col,
-            volume_col=forecast_volume_col,
-            sentiment_data=sentiment_for_forecast,
-            intervals=FORECAST_INTERVALS,
-        )
-        if asset_key.startswith("MCX") and price_scale_factor != 1.0:
-            forecast_result = scale_forecast_result_prices(
-                forecast_result,
-                price_scale_factor,
-                live_price,
+            current_label = TARGET_FORECAST_ASSETS.get(asset_keys[0], (asset_keys[0], currency, yf_ticker))[0]
+            st.info(
+                f"🎯 Forecasts use a combined AI model that ingests historical candles, live market prices, and live news sentiment to generate a quick target price forecast for {current_label}."
             )
 
-        if not forecast_result.get("rows"):
-            status_rows.append({
+        for asset_key in asset_keys:
+            if asset_key not in TARGET_FORECAST_ASSETS:
+                status_rows.append({
+                    "Instrument": asset_key,
+                    "Status": "Asset not configured for forecast",
+                })
+                continue
+
+            asset_label, asset_currency, asset_yf_ticker = TARGET_FORECAST_ASSETS[asset_key]
+            forecast_history = fetch_forecast_history(asset_yf_ticker, asset_key)
+            if forecast_history.empty:
+                status_rows.append({
+                    "Instrument": asset_label,
+                    "Status": "No candle history available",
+                })
+                continue
+
+            forecast_close_col = "Close" if "Close" in forecast_history.columns else "Adj Close"
+            forecast_volume_col = "Volume" if "Volume" in forecast_history.columns else None
+            raw_model_base_price = float(forecast_history[forecast_close_col].iloc[-1])
+
+            live_quote = get_forecast_live_quote(asset_key, asset_yf_ticker)
+            live_price = (
+                float(live_quote["price"])
+                if live_quote and live_quote.get("price") is not None
+                else raw_model_base_price
+            )
+            model_base_price = raw_model_base_price
+            price_scale_factor = 1.0
+
+            if asset_key.startswith("MCX"):
+                forecast_currency = "₹"
+                if live_quote and live_quote.get("price") is not None and raw_model_base_price > 0:
+                    price_scale_factor = live_price / raw_model_base_price
+                    model_base_price = raw_model_base_price * price_scale_factor
+            elif asset_key in ["NIFTY", "SENSEX", "BANKNIFTY"]:
+                forecast_currency = "₹"
+            else:
+                forecast_currency = asset_currency
+
+            forecast_history = apply_live_forecast_quote(forecast_history, asset_key, live_quote)
+            forecast_history = add_forecast_indicators(forecast_history, forecast_close_col)
+            sentiment_for_forecast = get_live_forecast_sentiment(asset_key, asset_label)
+
+            forecast_current_price = raw_model_base_price
+            if not asset_key.startswith("MCX") and live_quote and live_quote.get("price") is not None:
+                forecast_current_price = live_price
+
+            forecast_result = cached_build_target_price_forecast(
+                forecast_history,
+                forecast_current_price,
+                close_col=forecast_close_col,
+                volume_col=forecast_volume_col,
+                sentiment_data=sentiment_for_forecast,
+                intervals=FORECAST_INTERVALS,
+            )
+            if asset_key.startswith("MCX") and live_quote and live_quote.get("price") is not None and raw_model_base_price > 0:
+                forecast_result = scale_forecast_result_prices(
+                    forecast_result,
+                    price_scale_factor,
+                    live_price,
+                )
+                forecast_current_price = live_price
+
+            if not forecast_result.get("rows"):
+                status_rows.append({
+                    "Instrument": asset_label,
+                    "Status": forecast_result.get("message", "Forecast unavailable"),
+                })
+                continue
+
+            summary_row = {
                 "Instrument": asset_label,
-                "Status": forecast_result.get("message", "Forecast unavailable"),
-            })
-            continue
+                "Live Price": format_forecast_price(live_price, forecast_currency),
+                "Model Base": format_forecast_price(model_base_price, forecast_currency),
+                "Bias": forecast_result.get("signal", "NEUTRAL"),
+                "Confidence": f"{forecast_result.get('confidence', 0):.0f}%",
+                "Validation": f"{forecast_result.get('validation', {}).get('average_direction_accuracy', 0.0) * 100:.0f}%",
+                "AI Model": forecast_result.get("model", "AI ensemble"),
+                "Price Scale": "MCX INR" if asset_key.startswith("MCX") else forecast_currency,
+                "Pattern": forecast_result.get("pattern", {}).get("current_pattern", "NO_PATTERN"),
+                "Volume": forecast_result.get("volume", {}).get("anomaly_type", "UNAVAILABLE"),
+                "Open Interest": forecast_result.get("open_interest", {}).get("oi_trend", "UNAVAILABLE"),
+                "News": forecast_result.get("sentiment", {}).get("sentiment_label", "NEUTRAL"),
+                "Updated": datetime.now().strftime("%H:%M:%S"),
+            }
 
-        summary_row = {
-            "Instrument": asset_label,
-            "Live Price": format_forecast_price(live_price, forecast_currency),
-            "Model Base": format_forecast_price(model_base_price, forecast_currency),
-            "Bias": forecast_result.get("signal", "NEUTRAL"),
-            "Confidence": f"{forecast_result.get('confidence', 0):.0f}%",
-            "Validation": f"{forecast_result.get('validation', {}).get('average_direction_accuracy', 0.0) * 100:.0f}%",
-            "AI Model": forecast_result.get("model", "AI ensemble"),
-            "Price Scale": "MCX INR" if asset_key.startswith("MCX") and price_scale_factor != 1.0 else forecast_currency,
-            "Pattern": forecast_result.get("pattern", {}).get("current_pattern", "NO_PATTERN"),
-            "Volume": forecast_result.get("volume", {}).get("anomaly_type", "UNAVAILABLE"),
-            "Open Interest": forecast_result.get("open_interest", {}).get("oi_trend", "UNAVAILABLE"),
-            "News": forecast_result.get("sentiment", {}).get("sentiment_label", "NEUTRAL"),
-            "Updated": datetime.now().strftime("%H:%M:%S"),
-        }
+            for row in forecast_result["rows"]:
+                interval_label = row["Interval"]
+                summary_row[f"{interval_label} Forecast"] = format_forecast_price(
+                    row["Forecast Expected Price"],
+                    forecast_currency,
+                )
 
-        for row in forecast_result["rows"]:
-            interval_label = row["Interval"]
-            summary_row[f"{interval_label} Forecast"] = format_forecast_price(
-                row["Forecast Expected Price"],
-                forecast_currency,
-            )
+            completed_outcomes = forecast_result.get("completed_outcomes", [])
+            if completed_outcomes and len(asset_keys) == 1:
+                st.subheader("📈 Completed Forecast Validation")
+                completed_df = pd.DataFrame(completed_outcomes)
+                completed_df["Target Met"] = completed_df["Target Met"].map({True: "YES", False: "NO"})
+                completed_df["Model Base"] = completed_df["Model Base"].apply(lambda x: format_forecast_price(x, forecast_currency))
+                completed_df["Forecast Price"] = completed_df["Forecast Price"].apply(lambda x: format_forecast_price(x, forecast_currency))
+                completed_df["Actual Price"] = completed_df["Actual Price"].apply(lambda x: format_forecast_price(x, forecast_currency))
+                completed_df["Forecast Change %"] = completed_df["Forecast Change %"].map(lambda x: f"{x:.2f}%")
+                completed_df["Actual Change %"] = completed_df["Actual Change %"].map(lambda x: f"{x:.2f}%")
+                completed_df["Confidence"] = completed_df["Confidence"].map(lambda x: f"{x:.0f}%")
+                display_cols = [
+                    "Interval",
+                    "Model Base",
+                    "Forecast Price",
+                    "Actual Price",
+                    "Target Met",
+                    "Forecast Change %",
+                    "Actual Change %",
+                    "Confidence",
+                    "Model",
+                ]
+                st.dataframe(completed_df[display_cols], width="stretch", hide_index=True)
 
-        forecast_rows.append(summary_row)
+            forecast_rows.append(summary_row)
 
     if forecast_rows:
         grid_title = "All Instruments Forecast Grid" if len(asset_keys) > 1 else f"Forecast for {TARGET_FORECAST_ASSETS[asset_keys[0]][0]}"
@@ -1389,6 +1430,7 @@ def render_target_price_forecast(asset_keys=None):
         forecast_df = pd.DataFrame(forecast_rows)
         display_columns = [col for col in base_columns if col in forecast_df.columns]
         st.dataframe(forecast_df[display_columns], width="stretch", hide_index=True)
+        st.caption(f"Last updated: {datetime.now().strftime('%H:%M:%S')}")
 
     if status_rows:
         st.warning("Some instrument forecasts could not be generated from the current data source.")
@@ -1430,7 +1472,8 @@ with tab7:
 st.markdown("---")
 st.markdown("*⚠️ **DISCLAIMER**: This is an educational tool for analysis. Not financial advice. Always consult a professional advisor before trading. Past performance doesn't guarantee future results.*")
 
-if not target_forecast_refresh and (
+if (
+    target_forecast_refresh or
     (asset_name.startswith("MCX") and mcx_live_refresh) or
     (asset_name in ["NIFTY", "SENSEX", "BANKNIFTY"] and nse_live_refresh) or
     (asset_name in ["GC=F", "CL=F", "SI=F", "NG=F", "HG=F", "ZW=F", "ZS=F"] and global_live_refresh)
