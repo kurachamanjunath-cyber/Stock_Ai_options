@@ -264,6 +264,10 @@ def build_target_price_forecast(
 
         model_base_price = _latest(clean[close_col])
         current_price = _safe_float(current_price, model_base_price)
+        if model_base_price > 0 and current_price > 0:
+            live_price_diff = abs(current_price - model_base_price) / model_base_price
+            if live_price_diff > 0.0005:
+                model_base_price = current_price
         pattern = detect_candlestick_patterns(clean, close_col)
         support_resistance = calculate_support_resistance(clean, close_col)
 

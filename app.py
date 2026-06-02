@@ -212,7 +212,7 @@ with st.sidebar:
     display_name, currency, yf_ticker = ASSETS[category][asset_name]
     
     st.markdown("---")
-    period = st.selectbox("📅 Data Period", ["1mo", "3mo", "6mo", "1y"], index=2)
+    period = "3mo"  # Fixed historical window for AI background forecasting
     
     st.markdown("---")
     st.info("📊 **Mode**: INTRADAY OPTIONS ONLY\nFocused on today's trading signals based on live candlestick patterns.")
@@ -596,6 +596,26 @@ def get_forecast_live_quote(asset_key: str, yf_ticker: str) -> dict:
     if asset_key in ["NIFTY", "SENSEX", "BANKNIFTY"]:
         return fetch_live_nse_quote(asset_key) or {}
     return fetch_live_global_quote(yf_ticker) or {}
+
+
+def apply_live_forecast_quote(history: pd.DataFrame, asset_key: str, quote: dict) -> pd.DataFrame:
+    """Patch the latest forecast candle with live price data for NSE/global assets."""
+    if history.empty or quote is None or quote.get("price") is None:
+        return history
+    if asset_key.startswith("MCX"):
+        return history
+    if asset_key in ["NIFTY", "SENSEX", "BANKNIFTY"]:
+        return apply_live_nse_quote(history, quote)
+    return apply_live_global_quote(history, quote)
+
+
+@st.cache_data(ttl=15, show_spinner=False)
+def get_live_forecast_sentiment(asset_key: str, asset_label: str, num_articles: int = 8) -> dict:
+    """Get live news sentiment for forecast impact; fallback to the cached asset sentiment if needed."""
+    sentiment = get_live_news_sentiment(asset_key, num_articles=num_articles)
+    if not sentiment or sentiment.get("num_articles_analyzed", 0) == 0:
+        return get_forecast_sentiment(asset_label)
+    return sentiment
 
 
 def format_forecast_price(value: float, currency_symbol: str) -> str:
@@ -1241,6 +1261,10 @@ def render_target_price_forecast():
     forecast_rows = []
     status_rows = []
 
+    st.info(
+        "🎯 Forecasts use a combined AI model that ingests historical candles, live market prices, and live news sentiment to generate target price expectations."
+    )
+
     for asset_key, (asset_label, asset_currency, asset_yf_ticker) in TARGET_FORECAST_ASSETS.items():
         forecast_history = fetch_forecast_history(asset_yf_ticker, asset_key)
         if forecast_history.empty:
@@ -1273,12 +1297,17 @@ def render_target_price_forecast():
         else:
             forecast_currency = asset_currency
 
+        forecast_history = apply_live_forecast_quote(forecast_history, asset_key, live_quote)
         forecast_history = add_forecast_indicators(forecast_history, forecast_close_col)
-        sentiment_for_forecast = get_forecast_sentiment(asset_label)
+        sentiment_for_forecast = get_live_forecast_sentiment(asset_key, asset_label)
+
+        forecast_current_price = raw_model_base_price
+        if not asset_key.startswith("MCX") and live_quote and live_quote.get("price") is not None:
+            forecast_current_price = live_price
 
         forecast_result = cached_build_target_price_forecast(
             forecast_history,
-            raw_model_base_price,
+            forecast_current_price,
             close_col=forecast_close_col,
             volume_col=forecast_volume_col,
             sentiment_data=sentiment_for_forecast,
