@@ -7,6 +7,7 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.preprocessing import StandardScaler
 from .candlestick_patterns import detect_candlestick_patterns, calculate_support_resistance
 from .greeks import calculate_greeks
+from .volume_detector import detect_volume_anomaly
 
 
 def _nearest_strike(current_price: float, strike_interval: float) -> float:
@@ -232,11 +233,128 @@ def _option_trade(
         "technical_confirmation": f"AI confidence {confidence:.0f}%",
     }
 
+def _safe_confidence(value, default: float = 0.0) -> float:
+    try:
+        value = float(value)
+        return min(100.0, max(0.0, value))
+    except Exception:
+        return default
+
+
+def _build_trade_signal_gate(
+    ai_result: Dict,
+    pattern_analysis: Dict,
+    sentiment_data: Dict,
+    volume_anomaly: Dict,
+    live_quote: Dict,
+) -> Dict:
+    """Combine independent evidence and require agreement before authorizing a trade."""
+    ai_signal = ai_result.get("signal", "WAIT")
+    ai_confidence = _safe_confidence(ai_result.get("confidence", 0.0))
+
+    pattern_signal = pattern_analysis.get("signal", "WAIT")
+    pattern_confidence = _safe_confidence(pattern_analysis.get("confidence", 0.0))
+
+    sentiment = float((sentiment_data or {}).get("overall_sentiment", 0.0) or 0.0)
+    sentiment_confidence = _safe_confidence((sentiment_data or {}).get("confidence", 0.0))
+    if sentiment > 0.2:
+        sentiment_signal = "BUY_CALL"
+    elif sentiment < -0.2:
+        sentiment_signal = "BUY_PUT"
+    else:
+        sentiment_signal = "WAIT"
+
+    volume_ratio = float(
+        (volume_anomaly or {}).get("ratio",
+        (volume_anomaly or {}).get("ratio_to_avg", 0.0)) or 0.0
+    )
+    volume_is_anomaly = bool((volume_anomaly or {}).get("is_anomaly", False))
+
+    if live_quote:
+        quote_age = 9999.0
+        timestamp = live_quote.get("timestamp")
+        if timestamp is not None:
+            try:
+                quote_age = max(0.0, (pd.Timestamp.now(tz="UTC") - pd.Timestamp(timestamp).tz_localize("UTC")).total_seconds())
+            except Exception:
+                try:
+                    quote_age = max(0.0, (pd.Timestamp.now() - pd.Timestamp(timestamp)).total_seconds())
+                except Exception:
+                    quote_age = 9999.0
+        quote_fresh = quote_age <= 300.0 and live_quote.get("price") is not None
+    else:
+        quote_fresh = True
+        quote_age = 0.0
+
+    if ai_signal == "BUY_CALL":
+        directional_evidence = {
+            "AI": ai_confidence,
+            "Pattern": pattern_confidence if pattern_signal == "BUY_CALL" else 0.0,
+            "Sentiment": sentiment_confidence if sentiment_signal == "BUY_CALL" else 0.0,
+            "Volume": min(100.0, volume_ratio * 50.0) if volume_is_anomaly else 45.0,
+        }
+    elif ai_signal == "BUY_PUT":
+        directional_evidence = {
+            "AI": ai_confidence,
+            "Pattern": pattern_confidence if pattern_signal == "BUY_PUT" else 0.0,
+            "Sentiment": sentiment_confidence if sentiment_signal == "BUY_PUT" else 0.0,
+            "Volume": min(100.0, volume_ratio * 50.0) if volume_is_anomaly else 45.0,
+        }
+    else:
+        directional_evidence = {"AI": ai_confidence, "Pattern": 0.0, "Sentiment": 0.0, "Volume": 45.0}
+
+    agreement = sum(
+        1
+        for factor_name, agrees in (
+            ("AI", ai_signal in {"BUY_CALL", "BUY_PUT"}),
+            ("Pattern", pattern_signal == ai_signal),
+            ("Sentiment", sentiment_signal == ai_signal),
+        )
+        if agrees
+    )
+
+    weights = {"AI": 0.45, "Pattern": 0.20, "Sentiment": 0.20, "Volume": 0.15}
+    gate_confidence = sum(directional_evidence[name] * weights[name] for name in weights)
+
+    reasons = []
+    trade_allowed = ai_signal in {"BUY_CALL", "BUY_PUT"}
+    if not trade_allowed:
+        reasons.append("AI did not identify a directional edge")
+    if ai_confidence < 68.0:
+        trade_allowed = False
+        reasons.append("AI confidence below 68%")
+    if agreement < 2:
+        trade_allowed = False
+        reasons.append("Need agreement from at least two independent factors")
+    if not quote_fresh:
+        trade_allowed = False
+        reasons.append("Live quote is stale or unavailable")
+    if (sentiment_data or {}).get("num_articles_analyzed", 0) == 0:
+        reasons.append("No recent news articles; sentiment omitted")
+
+    signal = ai_signal if trade_allowed else "WAIT"
+
+    return {
+        "signal": signal,
+        "status": "TRADE" if trade_allowed else "WAIT",
+        "confidence": float(min(95.0, gate_confidence)),
+        "agreement_count": agreement,
+        "quote_fresh": quote_fresh,
+        "quote_age_seconds": float(quote_age),
+        "sentiment_signal": sentiment_signal,
+        "sentiment_confidence": sentiment_confidence,
+        "reasons": reasons,
+        "evidence": directional_evidence,
+    }
+
+
 def recommend_intraday_options(
     data: pd.DataFrame,
     current_price: float,
     strike_interval: int = 100,
-    close_col: str = "Close"
+    close_col: str = "Close",
+    sentiment_data: Dict = None,
+    live_quote: Dict = None,
 ) -> Dict:
     """
     Recommend specific options (strike, call/put) for intraday trading based on patterns AND technicals.
@@ -376,6 +494,28 @@ def recommend_intraday_options(
         recommendation["target_underlying"] = float(target_underlying)
         recommendation["stop_underlying"] = float(stop_underlying)
         recommendation["expected_move_pct"] = float(expected_move_pct * 100.0)
+
+        if "Volume" in data.columns:
+            volume_anomaly = detect_volume_anomaly(data["Volume"].dropna(), window=20)
+        else:
+            volume_anomaly = {"is_anomaly": False, "ratio": 0.0, "confidence": 0.0}
+
+        gate = _build_trade_signal_gate(
+            ai_result,
+            pattern_analysis,
+            sentiment_data or {},
+            volume_anomaly,
+            live_quote or {},
+        )
+
+        recommendation = {
+            **recommendation,
+            **gate,
+        }
+        if gate["status"] != "TRADE":
+            recommendation["today_trades"] = []
+            recommendation["option_candidates"] = 0
+            recommendation["message"] = "WAIT: " + "; ".join(gate["reasons"]) if gate["reasons"] else "WAIT: no sufficiently confirmed setup"
 
         return recommendation
     

@@ -69,6 +69,7 @@ def detect_volume_anomaly(
             "volume_std": volume_std,
             "anomaly_type": anomaly_type,
             "volume_trend": volume_trend,
+            "ratio": float(current_volume / avg_volume) if avg_volume > 0 else 1.0,
             "ratio_to_avg": float(current_volume / avg_volume) if avg_volume > 0 else 1.0
         }
     

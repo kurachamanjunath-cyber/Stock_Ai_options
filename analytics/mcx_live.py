@@ -1,7 +1,7 @@
 """Official MCX market-watch polling helpers."""
 import json
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Dict, List, Optional
 
 import pandas as pd
@@ -114,6 +114,28 @@ def _expiry(row: Dict):
     return pd.to_datetime(value, errors="coerce", dayfirst=True)
 
 
+_CACHE_EXPIRATION = timedelta(seconds=10)
+_cache = {}
+_cache_timestamp = {}
+
+
+def _fetch_mcx_market_watch_with_cache() -> List[Dict]:
+    now = datetime.now()
+    if (
+        "mcx_market_watch" in _cache
+        and now - _cache_timestamp["mcx_market_watch"] < _CACHE_EXPIRATION
+    ):
+        return _cache["mcx_market_watch"]
+
+    try:
+        rows = fetch_mcx_market_watch()
+        _cache["mcx_market_watch"] = rows
+        _cache_timestamp["mcx_market_watch"] = now
+        return rows
+    except Exception:
+        return _cache.get("mcx_market_watch", [])
+
+
 def fetch_mcx_market_watch() -> List[Dict]:
     session = requests.Session()
     session.trust_env = False
@@ -128,42 +150,34 @@ def get_live_mcx_quote(asset_name: str) -> Optional[Dict]:
     if not commodity:
         return None
 
-    rows = fetch_mcx_market_watch()
+    rows = _fetch_mcx_market_watch_with_cache()
     matches = []
-    exact_matches = []
     for row in rows:
         symbol = str(_find_value(row, ["Symbol"]) or "").strip().upper()
         text = _commodity_text(row)
         ltp = _number(_find_value(row, ["LTP", "Last Traded Price", "LastTradedPrice", "LastPrice"]))
-        if symbol == commodity and _is_futures_row(row) and ltp and ltp > 0:
-            exact_matches.append(row)
-        elif commodity in text and _is_futures_row(row) and ltp and ltp > 0:
-            matches.append(row)
+        if ltp and ltp > 0 and _is_futures_row(row):
+            if symbol == commodity or commodity in text:
+                matches.append(row)
 
-    if exact_matches:
-        matches = exact_matches
+    if matches:
+        matches.sort(key=lambda row: (_expiry(row) is pd.NaT, _expiry(row)))
+        row = matches[0]
+        price = _number(_find_value(row, ["LTP", "Last Traded Price", "LastTradedPrice", "LastPrice"]))
+        if price:
+            return {
+                "price": price,
+                "open": _number(_find_value(row, ["Open"])),
+                "high": _number(_find_value(row, ["High"])),
+                "low": _number(_find_value(row, ["Low"])),
+                "close": _number(_find_value(row, ["Close", "Previous Close", "PreviousClose", "Prev Close"])),
+                "volume": _number(_find_value(row, ["Vol (Lots)", "Volume", "Volume Lots", "VolLots"])),
+                "change": _number(_find_value(row, ["Abs. Chng", "Abs Chng", "AbsoluteChange", "Change"])),
+                "change_pct": _number(_find_value(row, ["% Change", "Percent Change", "PercentChange", "Change %"])),
+                "expiry": _find_value(row, ["Expiry Date", "ExpiryDate", "Expiry"]),
+                "commodity": commodity,
+                "source": "MCX market watch",
+                "timestamp": datetime.now(),
+            }
 
-    if not matches:
-        return None
-
-    matches.sort(key=lambda row: (_expiry(row) is pd.NaT, _expiry(row)))
-    row = matches[0]
-
-    price = _number(_find_value(row, ["LTP", "Last Traded Price", "LastTradedPrice", "LastPrice"]))
-    if price is None:
-        return None
-
-    return {
-        "price": price,
-        "open": _number(_find_value(row, ["Open"])),
-        "high": _number(_find_value(row, ["High"])),
-        "low": _number(_find_value(row, ["Low"])),
-        "close": _number(_find_value(row, ["Close", "Previous Close", "PreviousClose", "Prev Close"])),
-        "volume": _number(_find_value(row, ["Vol (Lots)", "Volume", "Volume Lots", "VolLots"])),
-        "change": _number(_find_value(row, ["Abs. Chng", "Abs Chng", "AbsoluteChange", "Change"])),
-        "change_pct": _number(_find_value(row, ["% Change", "Percent Change", "PercentChange", "Change %"])),
-        "expiry": _find_value(row, ["Expiry Date", "ExpiryDate", "Expiry"]),
-        "commodity": commodity,
-        "source": "MCX market watch",
-        "timestamp": datetime.now(),
-    }
+    return None

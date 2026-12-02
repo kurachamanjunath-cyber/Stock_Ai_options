@@ -1,0 +1,75 @@
+{
+  "trained_at": "2026-12-03T03:40:49.907481",
+  "live_data_integrated": false,
+  "indexes": {
+    "NIFTY": {
+      "daily": {
+        "status": "SUCCESS",
+        "artifact": "models/NIFTY_daily_ensemble.joblib",
+        "rows": 494,
+        "accuracy": 56.87,
+        "probability_up": 52.79
+      },
+      "1h": {
+        "status": "SUCCESS",
+        "artifact": "models/NIFTY_1h_ensemble.joblib",
+        "rows": 420,
+        "accuracy": 56.05,
+        "probability_up": 37.83
+      },
+      "15m": {
+        "status": "SUCCESS",
+        "artifact": "models/NIFTY_15m_ensemble.joblib",
+        "rows": 1499,
+        "accuracy": 59.42,
+        "probability_up": 41.67
+      }
+    },
+    "BANKNIFTY": {
+      "daily": {
+        "status": "SUCCESS",
+        "artifact": "models/BANKNIFTY_daily_ensemble.joblib",
+        "rows": 493,
+        "accuracy": 58.22,
+        "probability_up": 49.3
+      },
+      "1h": {
+        "status": "SUCCESS",
+        "artifact": "models/BANKNIFTY_1h_ensemble.joblib",
+        "rows": 420,
+        "accuracy": 59.51,
+        "probability_up": 37.5
+      },
+      "15m": {
+        "status": "SUCCESS",
+        "artifact": "models/BANKNIFTY_15m_ensemble.joblib",
+        "rows": 1499,
+        "accuracy": 61.38,
+        "probability_up": 39.1
+      }
+    },
+    "SENSEX": {
+      "daily": {
+        "status": "SUCCESS",
+        "artifact": "models/SENSEX_daily_ensemble.joblib",
+        "rows": 493,
+        "accuracy": 65.2,
+        "probability_up": 46.1
+      },
+      "1h": {
+        "status": "SUCCESS",
+        "artifact": "models/SENSEX_1h_ensemble.joblib",
+        "rows": 420,
+        "accuracy": 50.42,
+        "probability_up": 39.05
+      },
+      "15m": {
+        "status": "SUCCESS",
+        "artifact": "models/SENSEX_15m_ensemble.joblib",
+        "rows": 1499,
+        "accuracy": 58.06,
+        "probability_up": 40.56
+      }
+    }
+  }
+}

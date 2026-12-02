@@ -156,6 +156,20 @@ Stock_Ai_options/
 - Exit at 50% profit or at target level
 - Same-day exit recommended for intraday trades
 
+## AI Training & Validation
+
+- The app combines technical indicators, rolling ensembles, data-quality checks, timeframe agreement, and live option liquidity.
+- Models are evaluated on later, out-of-sample periods rather than only memorized training rows.
+- Use **Train / refresh AI models** in the app sidebar to rebuild NIFTY, BANKNIFTY, and SENSEX ensembles from recent Yahoo Finance history.
+- AI confidence is probabilistic and changes by symbol and timeframe. The app deliberately recommends **WAIT** when confirmation or data quality is insufficient.
+- 100% market prediction accuracy is not achievable or guaranteed.
+
+To retrain and report holdout metrics from the terminal:
+
+```bash
+python3 train_index_models.py
+```
+
 ## Performance & Testing
 
 ### Run Syntax Check

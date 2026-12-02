@@ -20,12 +20,26 @@ class NSELiveData:
     INDEX_MAPPING = {
         "NIFTY": "NIFTY 50",
         "SENSEX": "SENSEX",
-        "BANKNIFTY": "NIFTY BANK"
+        "BANKNIFTY": "NIFTY BANK",
+        "FINNIFTY": "NIFTY FIN SERVICE",
+        "MIDCPNIFTY": "NIFTY MID SELECT",
+        "NIFTYNEXT50": "NIFTY NEXT 50",
+        "INDIAVIX": "INDIA VIX",
+        "NIFTYIT": "NIFTY IT",
+        "NIFTYAUTO": "NIFTY AUTO",
+        "NIFTYPHARMA": "NIFTY PHARMA",
+        "NIFTYMETAL": "NIFTY METAL",
+        "NIFTYPSUBANK": "NIFTY PSU BANK",
+        "NIFTYREALTY": "NIFTY REALTY",
+        "NIFTYFMCG": "NIFTY FMCG",
+        "NIFTYENERGY": "NIFTY ENERGY",
     }
 
     def __init__(self):
         self.session = requests.Session()
         self.session.headers.update(self.HEADERS)
+        self._cache = {}
+        self._cache_time = {}
         # Initialize session with NSE
         self._init_session()
 
@@ -48,6 +62,12 @@ class NSELiveData:
         Returns:
             Dict with live price data or None if failed
         """
+        now = datetime.now()
+        cached = self._cache.get(index_symbol)
+        cached_at = self._cache_time.get(index_symbol)
+        if cached and cached_at and (now - cached_at).total_seconds() < 1:
+            return cached
+
         try:
             # Map to NSE API format
             nse_index = self.INDEX_MAPPING.get(index_symbol, index_symbol)
@@ -70,22 +90,26 @@ class NSELiveData:
                         if data.get("data"):
                             for item in data["data"]:
                                 if item.get("indexName") == nse_index:
-                                    return self._parse_index_data(item)
+                                    quote = self._parse_index_data(item)
+                                    return self._cache_quote(index_symbol, quote)
                     elif "allIndices" in endpoint:
                         if data.get("data"):
                             for item in data["data"]:
                                 if item.get("indexName") == nse_index or item.get("index") == nse_index:
-                                    return self._parse_index_data(item)
+                                    quote = self._parse_index_data(item)
+                                    return self._cache_quote(index_symbol, quote)
 
                 except Exception as e:
                     continue
 
             # Fallback to yfinance if NSE API fails
-            return self._get_yfinance_fallback(index_symbol)
+            quote = self._get_yfinance_fallback(index_symbol)
+            return self._cache_quote(index_symbol, quote)
 
         except Exception as e:
             print(f"Error fetching NSE live data for {index_symbol}: {e}")
-            return self._get_yfinance_fallback(index_symbol)
+            quote = self._get_yfinance_fallback(index_symbol)
+            return self._cache_quote(index_symbol, quote)
 
     def _parse_index_data(self, data: Dict) -> Dict:
         """Parse NSE API response."""
@@ -185,45 +209,179 @@ class NSELiveData:
         except Exception:
             return None
 
+    def get_index_option_chain(self, index_symbol: str, expiry_date: Optional[str] = None) -> Dict:
+        """Fetch and validate an NSE index option chain.
+
+        Returns a dictionary containing spot, expiry list, selected expiry,
+        and normalized call/put rows. NSE-supported symbols include NIFTY,
+        BANKNIFTY and other index products exposed by the public NSE API.
+        """
+        nse_symbol = {
+            "NIFTY": "NIFTY",
+            "SENSEX": "SENSEX",
+            "BANKNIFTY": "BANKNIFTY",
+            "FINNIFTY": "FINNIFTY",
+            "MIDCPNIFTY": "MIDCPNIFTY",
+            "NIFTYNEXT50": "NIFTYNXT50",
+            "NIFTYIT": "NIFTY IT",
+            "NIFTYAUTO": "NIFTY AUTO",
+            "NIFTYPHARMA": "NIFTY PHARMA",
+            "NIFTYMETAL": "NIFTY METAL",
+            "NIFTYPSUBANK": "NIFTY PSU BANK",
+            "NIFTYREALTY": "NIFTY REALTY",
+            "NIFTYFMCG": "NIFTY FMCG",
+            "NIFTYENERGY": "NIFTY ENERGY",
+        }.get(index_symbol)
+        if not nse_symbol:
+            return {"error": f"Live NSE option chain unavailable for {index_symbol}"}
+
+        try:
+            response = self.session.get(
+                f"{self.BASE_URL}/option-chain-indices",
+                params={"symbol": nse_symbol},
+                timeout=5,
+            )
+            response.raise_for_status()
+            payload = response.json()
+            records = payload.get("records", {})
+            data = records.get("data", [])
+            expiry_dates = list(records.get("expiryDates", []) or [])
+            if not data:
+                return {"error": "NSE option chain returned no contracts"}
+
+            selected_expiry = expiry_date
+            if selected_expiry not in expiry_dates:
+                selected_expiry = expiry_dates[0] if expiry_dates else None
+
+            spot = float(records.get("underlyingValue") or 0)
+            if spot <= 0:
+                quote = self.get_live_index_quote(index_symbol)
+                spot = float((quote or {}).get("price") or 0)
+
+            rows = []
+            for record in data:
+                if selected_expiry and record.get("expiryDate") != selected_expiry:
+                    continue
+                strike = float(record.get("strikePrice") or 0)
+                if strike <= 0:
+                    continue
+
+                for option_type, key in (("CE", "CE"), ("PE", "PE")):
+                    contract = record.get(key)
+                    if not contract:
+                        continue
+                    bid = float(contract.get("bidprice") or 0)
+                    ask = float(contract.get("askPrice") or 0)
+                    ltp = float(contract.get("lastPrice") or 0)
+                    iv = float(contract.get("impliedVolatility") or 0)
+                    oi = int(float(contract.get("openInterest") or 0))
+                    volume = int(float(contract.get("totalTradedVolume") or 0))
+
+                    if bid > 0 and ask < bid:
+                        continue
+
+                    rows.append({
+                        "Strike": strike,
+                        "Option": option_type,
+                        "LTP": ltp,
+                        "Bid": bid,
+                        "Ask": ask,
+                        "IV": iv,
+                        "OpenInterest": oi,
+                        "Volume": volume,
+                        "ChangeInOpenInterest": int(float(contract.get("changeinOpenInterest") or 0)),
+                        "Expiry": record.get("expiryDate"),
+                    })
+
+            if spot <= 0:
+                return {"error": "Could not determine option-chain spot price"}
+
+            chain = pd.DataFrame(rows)
+            if chain.empty:
+                return {"error": "No contracts found for selected expiry"}
+
+            return {
+                "symbol": index_symbol,
+                "spot": spot,
+                "expiry": selected_expiry,
+                "expiry_dates": expiry_dates,
+                "chain": chain,
+                "timestamp": datetime.now(),
+                "source": "NSE option-chain-indices",
+            }
+        except Exception as e:
+            return {"error": f"NSE option-chain fetch failed: {e}"}
+
     def _get_yfinance_fallback(self, index_symbol: str) -> Optional[Dict]:
-        """Fallback to yfinance for NSE data."""
+        """Fallback to yfinance with a fresh intraday candle."""
         try:
             import yfinance as yf
 
             ticker_map = {
                 "NIFTY": "^NSEI",
                 "SENSEX": "^BSESN",
-                "BANKNIFTY": "^NSEBANK"
+                "BANKNIFTY": "^NSEBANK",
+                "FINNIFTY": "^NSEFIN",
+                "MIDCPNIFTY": "^MIDCPNIFTY",
+                "NIFTYNEXT50": "^CNXNXT50",
+                "NIFTYIT": "^CNXIT",
+                "NIFTYAUTO": "^CNXAUTO",
+                "NIFTYPHARMA": "^CNXPHARMA",
+                "NIFTYMETAL": "^CNXMETAL",
+                "NIFTYPSUBANK": "^CNXPSUBANK",
+                "NIFTYREALTY": "^CNXREALTY",
+                "NIFTYFMCG": "^CNXFMCG",
+                "NIFTYENERGY": "^CNXENERGY",
             }
 
             ticker = ticker_map.get(index_symbol)
             if not ticker:
                 return None
 
-            data = yf.download(ticker, period="1d", interval="1m", progress=False)
+            data = yf.download(ticker, period="5d", interval="1m", progress=False, threads=False)
+            if data.empty:
+                data = yf.download(ticker, period="1d", interval="5m", progress=False, threads=False)
             if data.empty:
                 return None
 
             if isinstance(data.columns, pd.MultiIndex):
                 data.columns = data.columns.get_level_values(0)
+            data = data.dropna(subset=["Close"])
+            if data.empty:
+                return None
 
             latest = data.iloc[-1]
             prev_close = data.iloc[-2]["Close"] if len(data) > 1 else latest["Close"]
+            price = float(latest["Close"])
+            change = float(price - prev_close)
+
+            timestamp = datetime.now()
+            try:
+                if hasattr(data.index[-1], "to_pydatetime"):
+                    timestamp = data.index[-1].to_pydatetime()
+            except Exception:
+                pass
 
             return {
                 "symbol": index_symbol,
-                "price": float(latest["Close"]),
-                "change": float(latest["Close"] - prev_close),
-                "change_percent": float((latest["Close"] - prev_close) / prev_close * 100),
-                "open": float(latest["Open"]),
-                "high": float(latest["High"]),
-                "low": float(latest["Low"]),
-                "volume": int(latest["Volume"]) if "Volume" in data.columns else 0,
-                "timestamp": datetime.now(),
-                "source": "Yahoo Finance"
+                "price": price,
+                "change": change,
+                "change_percent": float(change / prev_close * 100) if prev_close else 0.0,
+                "open": float(latest.get("Open", price)),
+                "high": float(latest.get("High", price)),
+                "low": float(latest.get("Low", price)),
+                "volume": int(float(latest.get("Volume", 0) or 0)),
+                "timestamp": timestamp,
+                "source": "Yahoo Finance (intraday fallback)"
             }
-        except Exception as e:
+        except Exception:
             return None
+
+    def _cache_quote(self, index_symbol: str, quote: Optional[Dict]) -> Optional[Dict]:
+        if quote:
+            self._cache[index_symbol] = quote
+            self._cache_time[index_symbol] = datetime.now()
+        return quote
 
 # Global instance
 nse_client = NSELiveData()
@@ -251,3 +409,7 @@ def get_nse_index_history(index_symbol: str) -> Optional[pd.DataFrame]:
         DataFrame with OHLCV data or None
     """
     return nse_client.get_index_history(index_symbol)
+
+def get_nse_option_chain(index_symbol: str, expiry_date: Optional[str] = None) -> Dict:
+    """Get a validated NSE index option chain for a supported index symbol."""
+    return nse_client.get_index_option_chain(index_symbol, expiry_date)

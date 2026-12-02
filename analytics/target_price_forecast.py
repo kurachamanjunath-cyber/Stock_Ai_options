@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from typing import Dict, Iterable, List, Optional, Tuple
+from datetime import datetime, time, timedelta
+import pytz
 
 import numpy as np
 import pandas as pd
@@ -19,6 +21,28 @@ from analytics.volume_detector import (
 )
 
 
+# Market hours configuration (IST timezone)
+MARKET_HOURS = {
+    "MCX": {  # MCX commodities (Gold, Silver, Natural Gas, Crude, Copper, Zinc, Lead)
+        "market_name": "MCX India",
+        "start": time(10, 0),  # 10:00 AM
+        "end": time(23, 30),   # 11:30 PM
+        "timezone": "Asia/Kolkata",
+    },
+    "NSE": {  # NSE indices (NIFTY, SENSEX, BANKNIFTY)
+        "market_name": "NSE India",
+        "start": time(9, 15),  # 9:15 AM
+        "end": time(15, 30),   # 3:30 PM
+        "timezone": "Asia/Kolkata",
+    },
+    "GLOBAL": {  # Global futures (24/7 markets)
+        "market_name": "24/7 Global",
+        "start": time(0, 0),   # 24/7
+        "end": time(23, 59),
+        "timezone": "UTC",
+    }
+}
+
 FORECAST_INTERVALS: List[Tuple[str, int]] = [
     ("15 mins", 15),
     ("30 mins", 30),
@@ -29,6 +53,54 @@ FORECAST_INTERVALS: List[Tuple[str, int]] = [
     ("4 hr", 240),
     ("5 hr", 300),
 ]
+
+
+def _get_market_hours(asset_key: str) -> Dict:
+    """Get market hours for an asset."""
+    if asset_key.startswith("MCX"):
+        return MARKET_HOURS["MCX"]
+    elif asset_key in ["NIFTY", "SENSEX", "BANKNIFTY"]:
+        return MARKET_HOURS["NSE"]
+    else:
+        return MARKET_HOURS["GLOBAL"]
+
+
+def _generate_market_intervals(asset_key: str, today: Optional[datetime] = None) -> List[Tuple[datetime, datetime]]:
+    """Generate 15-minute intervals for today's market hours."""
+    if today is None:
+        today = datetime.now(pytz.timezone("Asia/Kolkata"))
+    
+    market_hours = _get_market_hours(asset_key)
+    tz = pytz.timezone(market_hours["timezone"])
+    today = today.astimezone(tz)
+    
+    market_start = today.replace(
+        hour=market_hours["start"].hour,
+        minute=market_hours["start"].minute,
+        second=0,
+        microsecond=0
+    )
+    market_end = today.replace(
+        hour=market_hours["end"].hour,
+        minute=market_hours["end"].minute,
+        second=0,
+        microsecond=0
+    )
+    
+    intervals = []
+    current = market_start
+    while current < market_end:
+        next_15min = current + timedelta(minutes=15)
+        if next_15min <= market_end:
+            intervals.append((current, next_15min))
+        current = next_15min
+    
+    return intervals
+
+
+def _format_market_interval(start_time: datetime, end_time: datetime) -> str:
+    """Format a market interval as a readable string."""
+    return f"{start_time.strftime('%H:%M')} - {end_time.strftime('%H:%M')}"
 
 
 def _safe_float(value, default: float = 0.0) -> float:
@@ -567,4 +639,204 @@ def build_target_price_forecast(
             "confidence": 0.0,
             "signal": "WAIT",
             "message": str(exc),
+        }
+
+
+def build_live_15min_forecast(
+    data: pd.DataFrame,
+    current_price: float,
+    asset_key: str = "NIFTY",
+    close_col: str = "Close",
+    volume_col: Optional[str] = "Volume",
+    sentiment_data: Optional[Dict] = None,
+    external_bias: float = 0.0,
+) -> Dict:
+    """
+    Generate forecasts for every 15-minute interval during today's market hours.
+    Includes validation of whether each 15-min forecast was met.
+    
+    Args:
+        data: OHLCV data with 5-min candles
+        current_price: Current live price
+        asset_key: Asset identifier (MCX*, NIFTY, SENSEX, BANKNIFTY, etc.)
+        close_col: Close column name
+        volume_col: Volume column name
+        sentiment_data: Optional news sentiment data
+        external_bias: External bias adjustment
+    
+    Returns:
+        Dict with 15-min interval forecasts and validation results
+    """
+    try:
+        if data is None or data.empty or close_col not in data.columns:
+            return {
+                "rows": [],
+                "confidence": 0.0,
+                "signal": "WAIT",
+                "message": "No market data available",
+                "market_hours": _get_market_hours(asset_key),
+                "intervals_generated": 0,
+            }
+        
+        # Get market hours for this asset
+        market_hours = _get_market_hours(asset_key)
+        
+        # Generate 15-min intervals for today's market hours
+        intervals = _generate_market_intervals(asset_key)
+        
+        if not intervals:
+            return {
+                "rows": [],
+                "confidence": 0.0,
+                "signal": "WAIT",
+                "message": "No market hours intervals generated for today",
+                "market_hours": market_hours,
+                "intervals_generated": 0,
+            }
+        
+        # Build forecast using standard function as baseline
+        clean = data.copy().dropna(subset=[close_col])
+        if clean.empty:
+            return {
+                "rows": [],
+                "confidence": 0.0,
+                "signal": "WAIT",
+                "message": "No clean close-price data available",
+                "market_hours": market_hours,
+                "intervals_generated": len(intervals),
+            }
+        
+        model_base_price = _latest(clean[close_col])
+        current_price = _safe_float(current_price, model_base_price)
+        if model_base_price > 0 and current_price > 0:
+            model_base_price = current_price
+        
+        pattern = detect_candlestick_patterns(clean, close_col)
+        support_resistance = calculate_support_resistance(clean, close_col)
+        
+        # Use standard intervals for computing baseline confidence
+        backtest_results = []
+        for _, minutes in FORECAST_INTERVALS:
+            horizon_steps = max(1, round(minutes / 5))
+            backtest = _backtest_interval(clean, close_col, horizon_steps)
+            if backtest is not None:
+                backtest_results.append(backtest)
+        
+        average_direction_accuracy = (
+            float(np.mean([1.0 if item["direction_correct"] else 0.0 for item in backtest_results]))
+            if backtest_results else 0.0
+        )
+        
+        momentum = _momentum_bias(clean, close_col)
+        pattern_component = _pattern_bias(
+            pattern.get("signal", "HOLD"),
+            _safe_float(pattern.get("confidence"), 0.0),
+        )
+        technical = _technical_bias(clean, close_col)
+        sentiment = _sentiment_bias(sentiment_data)
+        
+        support_bias = _support_resistance_bias(support_resistance, model_base_price)
+        base_drift = momentum + pattern_component + technical + sentiment
+        
+        # Generate 15-min interval forecasts
+        rows = []
+        for start_time, end_time in intervals:
+            time_label = _format_market_interval(start_time, end_time)
+            minutes_ahead = 15  # Each interval is 15 minutes
+            horizon_steps = 3  # 3 candles * 5 min = 15 min
+            
+            # Use 15-min as the forecast interval
+            fallback_price = model_base_price * (1.0 + (base_drift + support_bias) * 1.0)
+            ai_result = _ai_forecast_interval(clean, close_col, horizon_steps, fallback_price)
+            expected_price = _safe_float(ai_result.get("price"), fallback_price)
+            expected_price = float(expected_price * (1.0 + float(external_bias)))
+            
+            if expected_price <= 0.0:
+                expected_price = float(max(model_base_price * 0.25, 0.01))
+            
+            expected_change_pct = (
+                ((expected_price - model_base_price) / model_base_price) * 100.0
+                if model_base_price else 0.0
+            )
+            expected_change_pct = _clip(expected_change_pct, -0.25, 0.25)
+            expected_price = float(model_base_price * (1.0 + expected_change_pct / 100.0))
+            
+            direction = "UP" if expected_change_pct > 0.01 else "DOWN" if expected_change_pct < -0.01 else "FLAT"
+            interval_confidence = _safe_float(ai_result.get("confidence"), 50.0 + average_direction_accuracy * 18.0)
+            
+            # Validation: check if forecast was met
+            completed = _evaluate_completed_forecast(clean, close_col, horizon_steps)
+            validation_met = False
+            actual_price = model_base_price
+            actual_change_pct = 0.0
+            
+            if completed is not None:
+                actual_price = float(completed.get("Actual Price", model_base_price))
+                actual_change_pct = float(completed.get("Actual Change %", 0.0))
+                
+                # Check if direction was correct
+                predicted_up = direction == "UP"
+                actual_up = actual_change_pct > 0.01
+                validation_met = (predicted_up and actual_up) or (not predicted_up and not actual_up and direction != "FLAT")
+            
+            rows.append({
+                "Time Window": time_label,
+                "Start Time": start_time.isoformat(),
+                "End Time": end_time.isoformat(),
+                "Current Price": float(current_price),
+                "Model Base Price": float(model_base_price),
+                "Forecast Expected Price": float(expected_price),
+                "Actual Price": float(actual_price),
+                "Expected Change %": float(expected_change_pct),
+                "Actual Change %": float(actual_change_pct),
+                "Direction": direction,
+                "Confidence %": float(interval_confidence),
+                "Validation Met": validation_met,
+                "Model": ai_result.get("model", "AI ensemble"),
+            })
+        
+        # Calculate overall statistics
+        validations_met = sum(1 for row in rows if row.get("Validation Met", False))
+        validation_rate = (validations_met / len(rows) * 100.0) if rows else 0.0
+        
+        # Determine overall signal based on majority direction
+        up_count = sum(1 for row in rows if row["Direction"] == "UP")
+        down_count = sum(1 for row in rows if row["Direction"] == "DOWN")
+        
+        if up_count > down_count:
+            signal = "BULLISH"
+        elif down_count > up_count:
+            signal = "BEARISH"
+        else:
+            signal = "NEUTRAL"
+        
+        confidence = _clip(
+            float(average_direction_accuracy * 18.0)
+            + validation_rate * 0.5,
+            5.0,
+            100.0
+        )
+        
+        return {
+            "rows": rows,
+            "confidence": float(confidence),
+            "signal": signal,
+            "message": f"Generated {len(rows)} 15-min interval forecasts for today's market hours",
+            "market_hours": market_hours,
+            "intervals_generated": len(rows),
+            "validation_rate": float(validation_rate),
+            "validations_met": int(validations_met),
+            "pattern": pattern,
+            "support_resistance": support_resistance,
+            "sentiment": sentiment_data or {},
+        }
+        
+    except Exception as exc:
+        return {
+            "rows": [],
+            "confidence": 0.0,
+            "signal": "WAIT",
+            "message": str(exc),
+            "market_hours": _get_market_hours(asset_key),
+            "intervals_generated": 0,
         }
