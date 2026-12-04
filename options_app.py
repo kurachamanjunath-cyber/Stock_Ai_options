@@ -609,50 +609,29 @@ index_names = list(ASSETS.keys())
 if st.session_state.selected_index_symbol not in index_names:
     st.session_state.selected_index_symbol = "NIFTY"
 
-with st.sidebar:
-    st.subheader("Market watch")
-    category_filter = st.selectbox("Exchange", options=["All", "NSE", "BSE", "MCX"], index=0)
-    filtered_names = [
-        name for name in index_names
-        if category_filter == "All" or ASSETS[name].get("category", "NSE") == category_filter
-    ]
-    if not filtered_names:
-        filtered_names = index_names
+def index_label(name):
+    asset = ASSETS[name]
+    display_name = asset.get("name")
+    if display_name:
+        return f"{display_name} ({name})"
+    return name
 
-    def index_label(name):
-        asset = ASSETS[name]
-        display_name = asset.get("name")
-        if display_name:
-            return f"{display_name} ({name})"
-        return name
-
-    current_index = st.session_state.selected_index_symbol
-    if current_index not in filtered_names:
-        current_index = filtered_names[0]
-    selected_index = st.selectbox(
-        "Search / select instrument",
-        options=filtered_names,
-        index=filtered_names.index(current_index),
-        format_func=index_label,
-        key="upstox_market_watch_selector",
-    )
+selected_index = st.selectbox(
+    "Index / commodity",
+    options=index_names,
+    index=index_names.index(st.session_state.selected_index_symbol),
+    format_func=index_label,
+    key="upstox_mobile_instrument_selector",
+)
 st.session_state.selected_index_symbol = selected_index
 symbol = selected_index
 st.success(f"Selected: **{symbol}**")
-
+asset_details = ASSETS[symbol]
+st.caption(f"Category: {asset_details.get('category', 'NSE')} | Ticker: {asset_details['ticker']} | Strike step: ₹{asset_details['interval']}")
 with st.sidebar:
-    st.header("Index Details")
-    st.write(f"**Selected:** {symbol}")
-    instrument_category = ASSETS[symbol].get("category", "NSE")
-    st.caption(f"Category: {instrument_category} | Ticker: {ASSETS[symbol]['ticker']} | Strike step: ₹{ASSETS[symbol]['interval']}")
-
-    dhan_configured = bool(os.getenv("DHAN_API_KEY") and os.getenv("DHAN_CLIENT_ID"))
-    st.subheader("Live stream")
-    backend_url = os.getenv("STOCK_AI_BACKEND_URL", "").rstrip("/")
-    if backend_url:
-        st.success("Upstox V3 market backend configured")
-    else:
-        st.error("Upstox V3 market backend is not configured")
+    st.subheader("Market watch")
+    category_filter = st.selectbox("Exchange", options=["All", "NSE", "BSE", "MCX"], index=0)
+    st.caption("Use Index / commodity above to change the selected instrument.")
 
     if st.button("Refresh analysis", type="primary", key="refresh_india_analysis"):
         st.cache_data.clear()
@@ -852,11 +831,16 @@ div.stButton > button, div[data-testid="stFormSubmitButton"] > button { border-r
 section[data-testid="stSidebar"] .block-container { padding-top:1.25rem; }
 @media (max-width: 768px) {
   .block-container { padding:0.75rem 0.75rem 2rem 0.75rem; }
+  .upstox-header { flex-wrap:wrap; gap:.35rem; }
   .upstox-title { font-size:1.25rem; }
+  [data-testid="stSelectbox"] { width:100%; }
+  [data-testid="stSelectbox"] label, [data-testid="stSelectbox"] [data-baseweb="select"] { font-size:1rem !important; }
+  [data-testid="stSelectbox"] [data-baseweb="select"] > div { min-height:46px; }
   [data-testid="stHorizontalBlock"] { flex-wrap:wrap; }
   [data-testid="stHorizontalBlock"] [data-testid="column"] { width:50% !important; flex:1 1 50% !important; min-width:50% !important; }
   [data-testid="stMetric"] { padding:10px; }
   [data-testid="stMetricValue"] { font-size:1.25rem; }
+  [data-testid="stDataFrame"] { max-width:100%; overflow-x:auto; }
 }
 @media (max-width: 430px) {
   [data-testid="stHorizontalBlock"] [data-testid="column"] { width:100% !important; flex:1 1 100% !important; min-width:100% !important; }

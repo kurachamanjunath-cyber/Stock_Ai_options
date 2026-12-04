@@ -66,7 +66,7 @@ def configured_access_token() -> str:
 async def poll_upstox_quotes():
     """Poll the Upstox V3 quote API and broadcast cached normalized prices."""
     client = UpstoxClient(access_token=configured_access_token())
-    interval = max(float(os.getenv("MARKET_POLL_INTERVAL_SECONDS", "5.0")), 1.0)
+    interval = max(float(os.getenv("MARKET_POLL_INTERVAL_SECONDS", "10.0")), 10.0)
     invalid_token_cooldown = max(float(os.getenv("INVALID_TOKEN_COOLDOWN_SECONDS", "60")), 10.0)
     authentication_failed = False
 
