@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 import numpy as np
 import pandas as pd
 import streamlit as st
-import yfinance as yf
+import requests
 
 
 def get_project_dir():
@@ -70,6 +70,11 @@ except Exception:
     get_live_investing_commodities_quote = None
     get_live_global_quote = None
 
+try:
+    from analytics.upstox_integration import get_upstox_available_indices
+except Exception:
+    get_upstox_available_indices = None
+
 st.set_page_config(page_title="India NSE & MCX Decision Desk", layout="wide")
 
 ASSETS = {
@@ -87,11 +92,35 @@ ASSETS = {
     "NIFTYREALTY": {"ticker": "^CNXREALTY", "interval": 25, "currency": "₹"},
     "NIFTYFMCG": {"ticker": "^CNXFMCG", "interval": 50, "currency": "₹"},
     "NIFTYENERGY": {"ticker": "^CNXENERGY", "interval": 50, "currency": "₹", "category": "NSE"},
-    "MCXGOLD": {"ticker": "GC=F", "interval": 100, "currency": "₹", "category": "MCX", "reference": "Investing.com Gold"},
+    "MCXGOLD": {"ticker": "MCXGOLD", "interval": 100, "currency": "₹", "category": "MCX", "reference": "Upstox V3 MCX Gold"},
     "MCXSILVER": {"ticker": "SI=F", "interval": 100, "currency": "₹", "category": "MCX", "reference": "Investing.com Silver"},
     "MCXCRUDE": {"ticker": "CL=F", "interval": 50, "currency": "₹", "category": "MCX", "reference": "Investing.com Crude Oil WTI"},
     "MCXNATURALGAS": {"ticker": "NG=F", "interval": 5, "currency": "₹", "category": "MCX", "reference": "Investing.com Natural Gas"},
 }
+
+if get_upstox_available_indices:
+    try:
+        discovered_indices = get_upstox_available_indices()
+        for exchange in ("NSE", "BSE"):
+            for row in discovered_indices.get(exchange, []):
+                trading_symbol = str(row.get("symbol") or "").strip().upper()
+                name = str(row.get("name") or trading_symbol).strip()
+                symbol_key = "".join(ch for ch in trading_symbol if ch.isalnum())
+                if not symbol_key:
+                    continue
+                interval = 100 if exchange == "BSE" or "50" in trading_symbol else 50
+                if any(term in name.upper() for term in ("MICRO", "SMALL", "MID", "REALTY", "BANK", "PSU")):
+                    interval = min(interval, 25)
+                ASSETS.setdefault(symbol_key, {
+                    "ticker": trading_symbol,
+                    "interval": interval,
+                    "currency": "₹",
+                    "category": exchange,
+                    "name": name,
+                    "instrument_key": row.get("instrument_key"),
+                })
+    except Exception as exc:
+        print(f"Could not discover Upstox indices: {exc}")
 
 
 def safe_float(value, default=0.0):
@@ -214,37 +243,33 @@ def retrain_index_ai_models(symbol=None):
 
 @st.cache_data(ttl=60, show_spinner=False)
 def fetch_history(symbol, period="6mo", interval="1h"):
-    ticker = ASSETS[symbol]["ticker"]
-    if ASSETS[symbol].get("category") == "MCX" or not ticker:
+    if ASSETS[symbol].get("category") == "MCX":
         return pd.DataFrame()
-    try:
-        frame = yf.download(ticker, period=period, interval=interval, progress=False, auto_adjust=False, threads=False)
-        if frame is None or getattr(frame, "empty", True):
-            raise ValueError("Yahoo Finance returned no history")
-        if isinstance(frame.columns, pd.MultiIndex):
-            frame.columns = frame.columns.get_level_values(0)
-        frame = frame.rename(columns=str.title)
-        for column in ("Open", "High", "Low", "Close", "Volume"):
-            if column in frame.columns:
-                values = frame[column]
-                if isinstance(values, pd.DataFrame):
-                    frame[column] = values.iloc[:, 0]
-        frame = frame.dropna(subset=["Close"])
-        if not frame.empty:
-            frame.attrs["source"] = ASSETS[symbol]["reference"] if ASSETS[symbol].get("category") == "MCX" else "Yahoo Finance"
-            return frame
-    except Exception:
-        pass
 
-    if get_nse_index_history:
+    backend_url = os.getenv("STOCK_AI_BACKEND_URL", "").rstrip("/")
+    if backend_url:
         try:
-            fallback = get_nse_index_history(symbol)
-            if fallback is not None and not fallback.empty:
-                fallback.attrs["source"] = "NSE allIndices"
-                return fallback
+            response = requests.get(f"{backend_url}/api/history/{symbol}", timeout=5)
+            if response.status_code == 200:
+                payload = response.json()
+                records = payload.get("records") or []
+                if records:
+                    frame = pd.DataFrame(records)
+                    frame["DateTime"] = pd.to_datetime(frame["timestamp"])
+                    frame = frame.rename(columns={"open": "Open", "high": "High", "low": "Low", "close": "Close", "volume": "Volume"})
+                    frame = frame.set_index("DateTime").sort_index()
+                    frame.attrs["source"] = "Upstox V3 historical candles"
+                    return frame
         except Exception:
             pass
 
+    if get_nse_index_history:
+        try:
+            frame = get_nse_index_history(symbol)
+            if frame is not None and not frame.empty:
+                return frame
+        except Exception as exc:
+            print(f"Direct Upstox history unavailable for {symbol}: {exc}")
     return pd.DataFrame()
 
 
@@ -275,45 +300,34 @@ def add_indicators(frame):
 
 @st.cache_data(ttl=15, show_spinner=False)
 def live_quote(symbol):
-    if ASSETS[symbol].get("category") == "MCX":
-        ticker = ASSETS[symbol]["ticker"]
-        if get_live_investing_commodities_quote:
-            try:
-                quote = get_live_investing_commodities_quote(ticker)
+    backend_url = os.getenv("STOCK_AI_BACKEND_URL", "").rstrip("/")
+    if backend_url:
+        try:
+            response = requests.get(f"{backend_url}/api/quote/{symbol}", timeout=3)
+            if response.status_code == 200:
+                quote = response.json()
                 if quote and safe_float(quote.get("price")) > 0:
                     normalized = dict(quote)
                     normalized["change_percent"] = safe_float(normalized.get("change_percent", normalized.get("change_pct", 0.0)))
-                    normalized["source_type"] = "REFERENCE"
-                    normalized["source"] = ASSETS[symbol]["reference"]
-                    normalized["contract_type"] = "global futures reference; not MCX contract"
+                    normalized["source_type"] = "LIVE"
+                    normalized["source"] = "Upstox Live V3 via market backend"
+                    normalized["contract_type"] = "MCX futures" if ASSETS[symbol].get("category") == "MCX" else "index"
                     return normalized
-            except Exception:
-                pass
-        return None
+        except Exception:
+            pass
 
     if get_live_nse_quote:
         try:
             quote = get_live_nse_quote(symbol)
             if quote and safe_float(quote.get("price")) > 0:
                 normalized = dict(quote)
-                normalized["change_percent"] = safe_float(normalized.get("change_percent", normalized.get("change_pct", 0.0)))
-                normalized["source_type"] = "LIVE" if "Yahoo" not in str(normalized.get("source", "")) else "FALLBACK"
+                normalized["source_type"] = "LIVE"
+                normalized["source"] = "Upstox Live V3 direct"
+                normalized["contract_type"] = "index"
                 return normalized
-        except Exception:
-            pass
-    frame = fetch_history(symbol, period="5d", interval="5m")
-    if frame.empty:
-        return None
-    latest = frame.iloc[-1]
-    prev = frame.iloc[-2] if len(frame) > 1 else latest
-    price = safe_float(latest["Close"])
-    timestamp = datetime.now()
-    try:
-        if hasattr(frame.index[-1], "to_pydatetime"):
-            timestamp = frame.index[-1].to_pydatetime()
-    except Exception:
-        pass
-    return {"price": price, "open": safe_float(latest["Open"]), "high": safe_float(latest["High"]), "low": safe_float(latest["Low"]), "volume": safe_float(latest.get("Volume", 0)), "timestamp": timestamp, "source": "Yahoo Finance fallback", "source_type": "FALLBACK", "change": price - safe_float(prev["Close"]), "change_percent": ((price - safe_float(prev["Close"])) / max(safe_float(prev["Close"]), 1) * 100)}
+        except Exception as exc:
+            print(f"Direct Upstox quote unavailable for {symbol}: {exc}")
+    return None
 
 
 def nearest_strike(price, interval):
@@ -585,20 +599,43 @@ def chain_panel(symbol, analysis=None):
     st.dataframe(view, use_container_width=True, hide_index=True)
 
 
-st.title("📈 India NSE & MCX Market Decision Desk")
-st.caption("NSE index options and MCX futures planning — not a guaranteed prediction or automated trade.")
+st.markdown('<div class="upstox-header"><div class="upstox-title">India Market Decision Desk</div><div class="upstox-live">● LIVE WORKSPACE</div></div>', unsafe_allow_html=True)
+st.caption("NSE/BSE indices and MCX futures • broker execution remains manual")
 
 if "selected_index_symbol" not in st.session_state:
     st.session_state.selected_index_symbol = "NIFTY"
 
 index_names = list(ASSETS.keys())
-selected_index = st.radio(
-    "Select NSE index / MCX commodity",
-    options=index_names,
-    index=index_names.index(st.session_state.selected_index_symbol),
-    horizontal=True,
-    key="main_india_index_selector",
-)
+if st.session_state.selected_index_symbol not in index_names:
+    st.session_state.selected_index_symbol = "NIFTY"
+
+with st.sidebar:
+    st.subheader("Market watch")
+    category_filter = st.selectbox("Exchange", options=["All", "NSE", "BSE", "MCX"], index=0)
+    filtered_names = [
+        name for name in index_names
+        if category_filter == "All" or ASSETS[name].get("category", "NSE") == category_filter
+    ]
+    if not filtered_names:
+        filtered_names = index_names
+
+    def index_label(name):
+        asset = ASSETS[name]
+        display_name = asset.get("name")
+        if display_name:
+            return f"{display_name} ({name})"
+        return name
+
+    current_index = st.session_state.selected_index_symbol
+    if current_index not in filtered_names:
+        current_index = filtered_names[0]
+    selected_index = st.selectbox(
+        "Search / select instrument",
+        options=filtered_names,
+        index=filtered_names.index(current_index),
+        format_func=index_label,
+        key="upstox_market_watch_selector",
+    )
 st.session_state.selected_index_symbol = selected_index
 symbol = selected_index
 st.success(f"Selected: **{symbol}**")
@@ -611,11 +648,11 @@ with st.sidebar:
 
     dhan_configured = bool(os.getenv("DHAN_API_KEY") and os.getenv("DHAN_CLIENT_ID"))
     st.subheader("Live stream")
-    if dhan_configured:
-        st.success("Dhan credentials detected")
+    backend_url = os.getenv("STOCK_AI_BACKEND_URL", "").rstrip("/")
+    if backend_url:
+        st.success("Upstox V3 market backend configured")
     else:
-        st.warning("Public/yfinance fallback active")
-        st.caption("Add DHAN_API_KEY and DHAN_CLIENT_ID to .env for broker-grade live ticks.")
+        st.error("Upstox V3 market backend is not configured")
 
     if st.button("Refresh analysis", type="primary", key="refresh_india_analysis"):
         st.cache_data.clear()
@@ -643,7 +680,7 @@ st.info(f"**Session:** {session_status}")
 if ASSETS[symbol].get("category") == "MCX" and get_live_mcx_quote:
     mcx_quote_check = live_quote(symbol)
     if mcx_quote_check is None:
-        st.error("Investing.com global commodity reference unavailable. This is not an exact MCX feed. Wait for a licensed MCX/broker quote before entering.")
+        st.error("Upstox V3 MCX commodity quote unavailable. Verify token permissions and the selected contract.")
 
 analysis = analyze_direction(symbol)
 trade = build_trade(symbol, analysis)
@@ -764,6 +801,7 @@ if intelligence:
     else:
         st.caption("No saved rolling holdout metadata is available for this symbol.")
 
+
 def calculate_move_trigger(analysis: dict):
     frames = analysis.get("frames", {})
     frame = frames.get("15m")
@@ -793,3 +831,35 @@ if move_trigger["status"] == "ARMED":
     st.success(f"🟢 ENTRY TRIGGER ARMED — {move_trigger['reason']}")
 else:
     st.warning(f"🟡 WAIT FOR CONFIRMATION — {move_trigger['reason']}")
+
+st.markdown("""
+<style>
+:root { --upstox-blue:#387ed1; --upstox-green:#00a991; --upstox-red:#df514b; --surface:#111827; --card:#18212f; }
+[data-testid="stAppViewContainer"] { background: linear-gradient(180deg,#0b1220 0%,#101827 100%); }
+[data-testid="stHeader"] { background:transparent; }
+[data-testid="stSidebar"] { background:#121927; border-right:1px solid #263244; }
+[data-testid="stSidebar"] [data-testid="stMarkdownContainer"] p { color:#cbd5e1; }
+.block-container { max-width:1450px; padding-top:1.5rem; padding-bottom:3rem; }
+.upstox-header { display:flex; align-items:center; justify-content:space-between; margin-bottom:.55rem; }
+.upstox-title { color:#f8fafc; font-size:1.55rem; font-weight:750; letter-spacing:-.02em; }
+.upstox-live { color:#67d7c7; font-size:.78rem; font-weight:700; border:1px solid #24685f; background:#102820; border-radius:999px; padding:.28rem .65rem; }
+[data-testid="stMetric"] { background:var(--card); border:1px solid #263244; border-radius:12px; padding:14px 16px; box-shadow:0 8px 24px rgba(0,0,0,.12); }
+[data-testid="stMetricLabel"], [data-testid="stMetricValue"] { color:#f8fafc !important; }
+[data-testid="stDataFrame"] { border:1px solid #263244; border-radius:10px; overflow:hidden; }
+.stTabs [data-baseweb="tab"] { color:#a9b4c2; }
+.stTabs [aria-selected="true"] { color:#69a4ff; border-bottom-color:#387ed1; }
+div.stButton > button, div[data-testid="stFormSubmitButton"] > button { border-radius:8px; }
+section[data-testid="stSidebar"] .block-container { padding-top:1.25rem; }
+@media (max-width: 768px) {
+  .block-container { padding:0.75rem 0.75rem 2rem 0.75rem; }
+  .upstox-title { font-size:1.25rem; }
+  [data-testid="stHorizontalBlock"] { flex-wrap:wrap; }
+  [data-testid="stHorizontalBlock"] [data-testid="column"] { width:50% !important; flex:1 1 50% !important; min-width:50% !important; }
+  [data-testid="stMetric"] { padding:10px; }
+  [data-testid="stMetricValue"] { font-size:1.25rem; }
+}
+@media (max-width: 430px) {
+  [data-testid="stHorizontalBlock"] [data-testid="column"] { width:100% !important; flex:1 1 100% !important; min-width:100% !important; }
+}
+</style>
+""", unsafe_allow_html=True)

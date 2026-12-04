@@ -10,6 +10,8 @@ This skill provides a structured 10-step checklist for predicting accurate call 
 
 ## Prerequisites
 
+**Live market data source:** Use Upstox V3 exclusively for quotes, candles, instrument masters, and option chains. Never use mock, synthetic, randomized, Yahoo Finance, Investing.com, Dhan, or cached alternate-provider values. If Upstox is unavailable, report an explicit error and use `WAIT` or `NEUTRAL`; never fabricate live prices.
+
 Ensure these modules are ready before starting:
 - **Predictor** (`analytics/predictor.py`): ML model trained on historical price data
 - **Greeks** (`analytics/greeks.py`): Black-Scholes calculations for option premiums
@@ -60,7 +62,7 @@ for tf in timeframes:
     predictions[tf] = {
         "ml_prediction": ml_pred,  # confidence > 60%
         "pattern": patterns,  # pattern name + strength
-        "consensus": "UP" if (ml_pred == "UP" and patterns['direction'] == "UP") else "DOWN" if (ml_pred == "DOWN" and patterns['direction'] == "DOWN") else "NEUTRAL"
+        "consensus": "UP" if (ml_pred == "UP" and patterns['direction'] == "UP") else "DOWN" if (ml_pred == "DOWN" and patterns['direction'] == "DOWN") else "NEUTRAL",
     }
 ```
 **Validation**: Consensus across timeframes should align (15-min, 1-hr, daily all signal same direction for high conviction); pattern strength > 0.6 adds confidence.
@@ -85,7 +87,7 @@ sentiment = get_sentiment_score(
 # - Oil/commodity price moves → affects inflation expectations
 # - Geopolitical events → flight-to-safety trades in gold/silver
 ```
-**Validation**: Ensure confidence > 50%; track key themes to understand causal drivers; fallback to 0 (neutral) if API fails.
+**Validation**: Ensure confidence > 50%; track key themes to understand causal drivers. If sentiment data is unavailable, set it to zero-confidence neutral and exclude it from trade evidence.
 
 ---
 
@@ -281,7 +283,7 @@ EXIT RULES:
 | Premiums mismatch to Greeks | Stale IV or outdated Greeks | Recalculate Greeks with latest IV from option chain every 5 min |
 | Wrong strike selected | Over-aggressive directional assumption | Use dynamic delta targeting; select ATM ± 1-2 strikes only |
 | Model fails on weekends | Market closed; data stale | Skip predictions when market is closed; check trading hours |
-| Sentiment API timeout | NewsAPI rate limit or no articles | Fallback sentiment to 0 (neutral); don't block trade |
+| Sentiment API timeout | NewsAPI rate limit or no articles | Return zero-confidence neutral sentiment; exclude it from confirmation and don't block on live market data |
 | Volume not detected | Window size too small or threshold too high | Use 20+ day window; adjust Z-score threshold to 1.5 |
 | Gold/Silver trade fails | Fed decision released; volatility spike | Monitor Fed calendar; reduce position size on news days |
 | Trade at exact expiry | Theta decay accelerates in final minutes | Close 5 minutes before expiry; don't hold through close |

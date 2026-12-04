@@ -76,6 +76,15 @@ TASK COMPLETION RULES:
 
 Before starting a new task in the above plan, update progress in the plan.
 -->
+
+## Live Market Data Rule
+
+- **Upstox is the sole source** for live NSE/BSE/MCX quotes, historical candles, instrument masters, and option chains.
+- Do not add mock, synthetic, cached-from-another-provider, Yahoo Finance, Investing.com, Dhan, or any other fallback values for live market data.
+- When Upstox is unavailable or not configured, return an explicit `error`/unavailable status. Do not invent a price, chain, or market signal.
+- Preserve the existing `UPSTOX_ANALYTICS_TOKEN`/`UPSTOX_ACCESS_TOKEN` and `STOCK_AI_BACKEND_URL` conventions; keep credentials server-side.
+- Missing live data should be surfaced to the UI and recommendation logic as `WAIT`, `NEUTRAL`, or unavailable—not replaced with alternate-source data.
+
 - Work through each checklist item systematically.
 - Keep communication concise and focused.
 - Follow development best practices.

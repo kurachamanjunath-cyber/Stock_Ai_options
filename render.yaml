@@ -4,8 +4,25 @@ services:
     env: python
     buildCommand: pip install -r requirements.txt && playwright install --with-deps chromium
     startCommand: streamlit run app.py --server.address 0.0.0.0 --server.port $PORT
+    healthCheckPath: /_stcore/health
     envVars:
       - key: PYTHON_VERSION
         value: 3.11.9
       - key: PLAYWRIGHT_BROWSERS_PATH
         value: /opt/render/project/.playwright
+      - key: STOCK_AI_BACKEND_URL
+        sync: false
+
+  - type: web
+    name: upstox-market-api
+    env: python
+    buildCommand: pip install -r backend_requirements.txt
+    startCommand: uvicorn backend:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.9
+      - key: UPSTOX_ANALYTICS_TOKEN
+        sync: false
+      - key: MARKET_POLL_INTERVAL_SECONDS
+        value: 1.0

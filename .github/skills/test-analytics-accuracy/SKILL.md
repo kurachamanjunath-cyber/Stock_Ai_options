@@ -40,7 +40,7 @@ Checks sentiment scoring consistency and confidence calculation:
 # - Scores range from -1 to +1
 # - Confidence is 0-100 percentage
 # - Articles with similar tone get similar scores
-# - Fallback works when API unavailable
+# - Live-data failure returns an explicit unavailable status; no alternate-provider or synthetic fallback
 ```
 
 ### 4. **Volume Detection Test**

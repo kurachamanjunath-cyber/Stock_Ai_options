@@ -57,8 +57,15 @@ data = pd.DataFrame({
 - Sentiment: API call with timeout = 5 seconds
 - Volume: Analysis of 1000+ data points in < 100ms
 
+## Live Market Data Source
+- Use Upstox V3 exclusively for live NSE/BSE/MCX quotes, historical candles, instrument masters, and option chains.
+- Never use mocks, synthetic samples, randomized prices, Yahoo Finance, Investing.com, Dhan, or cached data from another provider as live values.
+- If Upstox credentials are absent or a request fails, return an explicit error/unavailable status and set live recommendations to `WAIT` or `NEUTRAL`.
+- Credentials must remain server-side through `UPSTOX_ANALYTICS_TOKEN`/`UPSTOX_ACCESS_TOKEN`; UI code must use `STOCK_AI_BACKEND_URL` when available.
+
 ## Error Handling
-- Never raise exceptions silently; return error dicts with "error" key
-- Log to console with clear messages for debugging
-- Always provide fallback values when APIs/data fail
-- Include original data diagnostics in error responses
+- Never raise exceptions silently; return dicts with an explicit `error` key.
+- Log failures with clear, actionable messages.
+- Do not provide fallback market prices or fallback option chains.
+- Model failures may return `NEUTRAL` with zero confidence only, and the response must include the failure reason.
+- Include original data diagnostics in error responses without exposing credentials or secrets.

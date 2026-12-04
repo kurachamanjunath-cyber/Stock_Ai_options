@@ -22,3 +22,7 @@ coverage.xml
 .hypothesis
 .DS_Store
 .vscode/
+# Local environment and credentials
+.env
+.env.*
+!.env.example

@@ -215,3 +215,31 @@ For issues or questions:
 
 **Last Updated**: May 2026
 **Version**: 2.0 - Intraday Focus Edition
+
+## Upstox V3 FastAPI backend
+
+Run the live-market backend locally:
+
+```bash
+export UPSTOX_ANALYTICS_TOKEN="your-analytics-token"
+uvicorn backend:app --host 0.0.0.0 --port 8000
+```
+
+Then run Streamlit with the backend URL:
+
+```bash
+export STOCK_AI_BACKEND_URL="http://localhost:8000"
+streamlit run app.py
+```
+
+The backend exposes:
+- `GET /api/health`
+- `GET /api/quote/{symbol}`
+- `WS /ws/market`
+
+Keep the Analytics token only in server environment variables. On Render, configure `UPSTOX_ANALYTICS_TOKEN` on `upstox-market-api` and `STOCK_AI_BACKEND_URL` on `stock-ai-options` with the backend's HTTPS URL.
+
+## Live Upstox Index Coverage
+- NSE and BSE indices are discovered directly from Upstox instrument master files, rather than using a fixed short list.
+- The market watch automatically includes available NSE/BSE indices, including NIFTY, BANKNIFTY, SENSEX, FINNIFTY, sectoral, thematic, and broader-market indices.
+- The interface uses an exchange/category filter and compact instrument search for desktop and mobile screens.

@@ -169,29 +169,15 @@ All modules must meet:
 - **Volume**: Anomaly detection on 1000+ data points in < 100ms
 - **Intraday Options**: Fetch + parse option chain in < 2 seconds
 
-## Error Handling & Fallbacks
+## Error Handling and Market Data Source
 
-**Never fail silently:**
-```python
-# BAD: Raises exception and breaks workflow
-premium = calculate_call_premium(...)  # Might crash
-
-# GOOD: Return error dict with fallback
-try:
-    premium = calculate_call_premium(...)
-except Exception as e:
-    return {
-        "error": f"Greeks calculation failed: {str(e)}",
-        "fallback_premium": last_known_premium,
-        "timestamp": datetime.now()
-    }
-```
-
-**Fallback strategy:**
-- Greeks fail → Use bid price as fallback premium
-- Sentiment API timeout → Fallback to neutral (score = 0, confidence = 0)
-- Volume data insufficient → Skip anomaly detection; assume normal volume
-- Prediction model error → Return NEUTRAL direction (confidence = 0)
+**Never fail silently or substitute another market source:**
+- Upstox V3 is the only source for live quotes, historical candles, and option chains.
+- Do not add mock, synthetic, random, Yahoo Finance, Investing.com, Dhan, or other fallback market data.
+- If Upstox is missing credentials, times out, returns an error, or provides stale/incomplete data, return an explicit error dict and show `WAIT` or unavailable status.
+- Greeks or premium calculations must not invent prices. If required live inputs are unavailable, return an error rather than using a fabricated or alternate-provider value.
+- Model-only failures may return `NEUTRAL` with zero confidence because they are not market-price substitutions; include the failure reason.
+- Insufficient volume or sentiment data should skip the affected signal or use zero-confidence neutral output, but must not be represented as confirmed market evidence.
 
 ## Testing Checklist
 
