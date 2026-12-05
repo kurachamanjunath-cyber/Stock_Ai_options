@@ -12,7 +12,11 @@ import pandas as pd
 import requests
 from analytics.intelligence import (
     MIN_MODEL_ACCURACY_EDGE, MIN_MODEL_BRIER_GAIN, MODEL_FEATURES,
-    MODEL_FEATURE_VERSION, directional_model_factories, enrich_ohlcv,
+    MODEL_FEATURE_VERSION, MODEL_VALIDATION_VERSION, MIN_SELECTIVE_ACCURACY,
+    MIN_SELECTIVE_PREDICTIONS, SELECTIVE_PROBABILITY_THRESHOLD,
+    MIN_SELECTIVE_SESSIONS,
+    chronological_baseline_score, directional_model_factories, expanding_time_splits,
+    enrich_ohlcv, selective_prediction_metrics,
 )
 from analytics.upstox_integration import UpstoxClient
 
@@ -110,13 +114,12 @@ def train_one(symbol, ticker, timeframe, interval):
     fold_baseline_accuracies = []
     fold_briers = []
     fold_brier_baselines = []
-    for edge in (0.70, 0.80, 0.90):
-        split = int(len(valid) * edge)
-        train = valid.iloc[:split]
-        test = valid.iloc[split:]
-        if len(train) < 80 or len(test) < 12:
-            continue
-        prior_up = float(train["target"].mean())
+    out_of_sample_probabilities = []
+    out_of_sample_labels = []
+    out_of_sample_timestamps = []
+    out_of_sample_probabilities = []
+    out_of_sample_labels = []
+    for train, test in expanding_time_splits(valid):
         model_probabilities = []
         for model in directional_model_factories():
             try:
@@ -132,14 +135,14 @@ def train_one(symbol, ticker, timeframe, interval):
         test_labels = test["target"].to_numpy()
         fold_scores.append(float(np.mean((ensemble_up >= 0.5) == test_labels)))
         fold_briers.append(float(np.mean((ensemble_up - test_labels) ** 2)))
-        prior_probabilities = np.full(len(test), prior_up)
-        momentum_probabilities = np.where(test["RET1"].to_numpy() >= 0, 0.60, 0.40)
-        majority_prediction = int(prior_up >= 0.5)
-        momentum_prediction = (momentum_probabilities >= 0.5).astype(int)
-        fold_baseline_accuracies.append(max(float(np.mean(test_labels == majority_prediction)),
-                                            float(np.mean(test_labels == momentum_prediction))))
-        fold_brier_baselines.append(min(float(np.mean((prior_probabilities - test_labels) ** 2)),
-                                        float(np.mean((momentum_probabilities - test_labels) ** 2))))
+        out_of_sample_probabilities.extend(ensemble_up.tolist())
+        out_of_sample_labels.extend(test_labels.astype(int).tolist())
+        out_of_sample_timestamps.extend(test.index.tolist())
+        out_of_sample_probabilities.extend(ensemble_up.tolist())
+        out_of_sample_labels.extend(test_labels.astype(int).tolist())
+        baseline_accuracy, baseline_brier, _ = chronological_baseline_score(train, test)
+        fold_baseline_accuracies.append(baseline_accuracy)
+        fold_brier_baselines.append(baseline_brier)
 
     trained_models = []
     probabilities = []
@@ -163,28 +166,49 @@ def train_one(symbol, ticker, timeframe, interval):
     baseline_brier = float(np.mean(fold_brier_baselines)) if fold_brier_baselines else 1.0
     accuracy_edge = holdout_accuracy - baseline_accuracy
     brier_gain = baseline_brier - holdout_brier
-    if (accuracy_edge < MIN_MODEL_ACCURACY_EDGE or brier_gain < MIN_MODEL_BRIER_GAIN):
+    selective = selective_prediction_metrics(out_of_sample_probabilities, out_of_sample_labels,
+                                             out_of_sample_timestamps)
+    selective_pass = (selective["predictions"] >= MIN_SELECTIVE_PREDICTIONS
+                      and selective["sessions"] >= MIN_SELECTIVE_SESSIONS
+                      and selective["accuracy"] is not None
+                      and selective["accuracy"] >= MIN_SELECTIVE_ACCURACY)
+    if (accuracy_edge < MIN_MODEL_ACCURACY_EDGE or brier_gain < MIN_MODEL_BRIER_GAIN or not selective_pass):
         return {"status": "NO_VALIDATED_EDGE", "rows": len(frame), "accuracy": round(holdout_accuracy * 100, 2),
                 "baseline_accuracy": round(baseline_accuracy * 100, 2),
                 "brier": round(holdout_brier, 4), "baseline_brier": round(baseline_brier, 4),
-                "accuracy_edge": round(accuracy_edge * 100, 2), "brier_gain": round(brier_gain, 4), **date_range}
+                "accuracy_edge": round(accuracy_edge * 100, 2), "brier_gain": round(brier_gain, 4),
+                "selective_threshold": SELECTIVE_PROBABILITY_THRESHOLD,
+                "selective_accuracy": None if selective["accuracy"] is None else round(selective["accuracy"] * 100, 2),
+                "selective_predictions": selective["predictions"],
+                "selective_sessions": selective["sessions"],
+                "selective_coverage": round(selective["coverage"] * 100, 2), **date_range}
 
     os.makedirs("models", exist_ok=True)
     artifact = {
         "models": trained_models,
         "features": FEATURES,
         "model_feature_version": MODEL_FEATURE_VERSION,
+        "validation_version": MODEL_VALIDATION_VERSION,
         "target_definition": "next candle closes up versus down",
         "accuracy": holdout_accuracy,
         "accuracy_edge": accuracy_edge,
         "baseline_accuracy": baseline_accuracy,
         "brier": holdout_brier,
         "baseline_brier": baseline_brier,
+        "selective_threshold": SELECTIVE_PROBABILITY_THRESHOLD,
+        "selective_accuracy": selective["accuracy"],
+        "selective_predictions": selective["predictions"],
+        "selective_sessions": selective["sessions"],
+        "selective_coverage": selective["coverage"],
         "minimum_accuracy_edge": MIN_MODEL_ACCURACY_EDGE,
         "minimum_brier_gain": MIN_MODEL_BRIER_GAIN,
+        "minimum_selective_accuracy": MIN_SELECTIVE_ACCURACY,
+        "minimum_selective_predictions": MIN_SELECTIVE_PREDICTIONS,
+        "minimum_selective_sessions": MIN_SELECTIVE_SESSIONS,
         "validation_status": "VALIDATED",
         "training_window_sessions": "all_available",
         "training_scope": "all_available",
+        "validation_method": "three disjoint expanding walk-forward folds with one-bar boundary purge and 95% selective precision gate",
         "training_sessions": session_count,
         "training_start": date_range["training_start"],
         "training_end": date_range["training_end"],
@@ -208,6 +232,11 @@ def train_one(symbol, ticker, timeframe, interval):
         "baseline_brier": round(baseline_brier, 4),
         "accuracy_edge": round(accuracy_edge * 100, 2),
         "brier_gain": round(brier_gain, 4),
+        "selective_threshold": SELECTIVE_PROBABILITY_THRESHOLD,
+        "selective_accuracy": round(selective["accuracy"] * 100, 2),
+        "selective_predictions": selective["predictions"],
+        "selective_sessions": selective["sessions"],
+        "selective_coverage": round(selective["coverage"] * 100, 2),
         "probability_up": round(artifact["probability_up"] * 100, 2),
         **date_range,
     }
@@ -217,11 +246,17 @@ def main():
     argparse.ArgumentParser(description="Train index models on all available Upstox V3 candle history").parse_args()
     results = {"trained_at": datetime.now(ZoneInfo("Asia/Kolkata")).isoformat(),
                "training_window_sessions": "all_available", "training_scope": "all_available",
+               "validation_method": "three disjoint expanding walk-forward folds with one-bar boundary purge and 95% selective precision gate",
                "model_feature_version": MODEL_FEATURE_VERSION,
+               "validation_version": MODEL_VALIDATION_VERSION,
                "target_definition": "next candle closes up versus down",
-               "baseline_definition": "best chronological majority-rate or 60/40 previous-candle momentum baseline",
+               "baseline_definition": "majority-rate or 60/40 momentum baseline selected on earlier training data only",
                "minimum_accuracy_edge": MIN_MODEL_ACCURACY_EDGE,
                "minimum_brier_gain": MIN_MODEL_BRIER_GAIN,
+               "selective_probability_threshold": SELECTIVE_PROBABILITY_THRESHOLD,
+               "minimum_selective_accuracy": MIN_SELECTIVE_ACCURACY,
+               "minimum_selective_predictions": MIN_SELECTIVE_PREDICTIONS,
+               "minimum_selective_sessions": MIN_SELECTIVE_SESSIONS,
                "data_source": "Upstox V3", "indexes": {}}
     configurations = {
         "daily": "1d",
