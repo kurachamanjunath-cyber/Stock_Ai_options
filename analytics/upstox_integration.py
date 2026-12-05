@@ -166,11 +166,14 @@ class UpstoxClient:
             change = ltp - prev_close if prev_close else float(quote.get("net_change") or 0)
             change_percent = float(change / prev_close * 100) if prev_close else 0.0
 
-            timestamp = datetime.now()
+            timestamp = datetime.now(ZoneInfo("Asia/Kolkata")).replace(tzinfo=None)
             ts_value = quote.get("timestamp")
             if ts_value:
                 try:
-                    timestamp = datetime.fromisoformat(str(ts_value).replace("Z", "+00:00")).replace(tzinfo=None)
+                    parsed_timestamp = datetime.fromisoformat(str(ts_value).replace("Z", "+00:00"))
+                    if parsed_timestamp.tzinfo is not None:
+                        parsed_timestamp = parsed_timestamp.astimezone(ZoneInfo("Asia/Kolkata"))
+                    timestamp = parsed_timestamp.replace(tzinfo=None)
                 except Exception:
                     pass
 

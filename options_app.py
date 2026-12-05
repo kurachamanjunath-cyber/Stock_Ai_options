@@ -362,6 +362,28 @@ def live_quote(symbol):
     return None
 
 
+def quote_age_seconds(timestamp):
+    if timestamp is None:
+        return float("inf")
+    try:
+        value = pd.Timestamp(timestamp)
+        value = value.tz_localize("Asia/Kolkata") if value.tzinfo is None else value.tz_convert("Asia/Kolkata")
+        return max(0.0, (pd.Timestamp.now(tz="Asia/Kolkata") - value).total_seconds())
+    except Exception:
+        return float("inf")
+
+
+def quote_time_label(timestamp):
+    if timestamp is None:
+        return "time unavailable"
+    try:
+        value = pd.Timestamp(timestamp)
+        value = value.tz_localize("Asia/Kolkata") if value.tzinfo is None else value.tz_convert("Asia/Kolkata")
+        return value.strftime("%H:%M:%S IST")
+    except Exception:
+        return "time unavailable"
+
+
 def nearest_strike(price, interval):
     return float(round(price / interval) * interval)
 
@@ -563,22 +585,45 @@ def build_trade(symbol, analysis):
 
 @st.fragment(run_every="2s")
 def render_index_cards():
-    columns = st.columns(3)
-    for card, card_symbol in zip(columns, ("NIFTY", "BANKNIFTY", "SENSEX")):
-        spot_key = upstox_client.get_instrument_key(card_symbol) if upstox_client else None
-        tick = (get_live_ticks([spot_key]).get(spot_key) if get_live_ticks and spot_key else None) or {}
-        fallback = live_quote(card_symbol) or {}
-        price = safe_float(tick.get("price")) or safe_float(fallback.get("price"))
-        change = safe_float(tick.get("change_percent")) if tick else safe_float(fallback.get("change_percent"))
-        tick_time = tick.get("timestamp")
-        is_live = tick_time is not None and (datetime.now(ZoneInfo("Asia/Kolkata")) - tick_time).total_seconds() <= 10
-        card.metric(card_symbol, f"₹{price:,.2f}" if price else "—", f"{change:+.2f}% · {'LIVE' if is_live else 'waiting for stream'}" if price else "Quote unavailable")
-        if tick_time:
-            card.caption(f"Tick {tick_time.strftime('%H:%M:%S')} IST")
-        if card.button("Open", key=f"open_index_{card_symbol}", use_container_width=True):
-            st.session_state.selected_index_symbol = card_symbol
-            st.session_state.upstox_mobile_instrument_selector = card_symbol
-            st.rerun()
+    selected = st.session_state.get("selected_index_symbol", "NIFTY")
+    with st.container(key="market-index-cards"):
+        columns = st.columns(3, gap="small")
+        for card, card_symbol in zip(columns, ("NIFTY", "BANKNIFTY", "SENSEX")):
+            spot_key = upstox_client.get_instrument_key(card_symbol) if upstox_client else None
+            tick = (get_live_ticks([spot_key]).get(spot_key) if get_live_ticks and spot_key else None) or {}
+            tick_age = quote_age_seconds(tick.get("timestamp"))
+            fallback = live_quote(card_symbol) or {}
+            quote_age = quote_age_seconds(fallback.get("timestamp"))
+
+            if safe_float(tick.get("price")) > 0 and tick_age <= 10:
+                price = safe_float(tick.get("price"))
+                change = safe_float(tick.get("change_percent"))
+                state = f"LIVE STREAM · {quote_time_label(tick.get('timestamp'))}"
+            elif safe_float(fallback.get("price")) > 0 and quote_age <= 45:
+                price = safe_float(fallback.get("price"))
+                change = safe_float(fallback.get("change_percent"))
+                state = f"LIVE QUOTE · {quote_time_label(fallback.get('timestamp'))}"
+            elif safe_float(fallback.get("price")) > 0 and not nse_market_is_live() and quote_age <= 36 * 3600:
+                price = safe_float(fallback.get("price"))
+                change = safe_float(fallback.get("change_percent"))
+                state = f"LAST QUOTE · {quote_time_label(fallback.get('timestamp'))}"
+            else:
+                price = 0.0
+                change = 0.0
+                state = "LIVE DATA WAITING"
+
+            label = (
+                f"**{card_symbol}**\n\n"
+                f"{'₹' + format(price, ',.2f') if price else '₹—'}\n\n"
+                f"{change:+.2f}% · {state}" if price else
+                f"**{card_symbol}**\n\n₹—\n\n{state}"
+            )
+            if card.button(label, key=f"market_index_{card_symbol}", width="stretch",
+                           type="primary" if card_symbol == selected else "secondary",
+                           help=f"Open {card_symbol} market view"):
+                st.session_state.selected_index_symbol = card_symbol
+                st.session_state.upstox_mobile_instrument_selector = card_symbol
+                st.rerun()
 
 
 @st.fragment(run_every="2s")
@@ -1037,15 +1082,15 @@ def render_price_chart(symbol, analysis):
 st.markdown('<div class="upstox-header"><div class="upstox-title">India Market Decision Desk</div><div class="upstox-live">● LIVE WORKSPACE</div></div>', unsafe_allow_html=True)
 st.caption("Market overview · AI signals · live option contracts")
 
-st.markdown("#### Market indices")
-render_index_cards()
-
-if "selected_index_symbol" not in st.session_state:
-    st.session_state.selected_index_symbol = "NIFTY"
-
 index_names = list(ASSETS.keys())
-if st.session_state.selected_index_symbol not in index_names:
+if "selected_index_symbol" not in st.session_state or st.session_state.selected_index_symbol not in index_names:
     st.session_state.selected_index_symbol = "NIFTY"
+if "upstox_mobile_instrument_selector" not in st.session_state:
+    st.session_state.upstox_mobile_instrument_selector = st.session_state.selected_index_symbol
+
+st.markdown("#### Market indices")
+st.caption("Tap an index card to open it · swipe the row horizontally on mobile")
+render_index_cards()
 
 def index_label(name):
     asset = ASSETS[name]
@@ -1057,7 +1102,6 @@ def index_label(name):
 selected_index = st.selectbox(
     "Index / commodity",
     options=index_names,
-    index=index_names.index(st.session_state.selected_index_symbol),
     format_func=index_label,
     key="upstox_mobile_instrument_selector",
 )
@@ -1308,6 +1352,16 @@ div.stButton > button:hover {{ border-color:#00a86b; color:#008f68; }}
 section[data-testid="stSidebar"] .block-container {{ padding-top:1.25rem; }}
 h1, h2, h3, h4 {{ color:{text_fg} !important; letter-spacing:-.025em; }}
 [data-testid="stCaptionContainer"] {{ color:{muted_fg}; }}
+[class*="st-key-market-index-cards"] button {{
+  min-height:116px; height:100%; padding:14px; text-align:left !important; justify-content:flex-start; align-items:flex-start;
+  white-space:normal; overflow-wrap:anywhere; border-radius:14px; scroll-snap-align:start;
+  background:{card_bg} !important; color:{text_fg} !important; border-color:{border_color} !important;
+}}
+[class*="st-key-market-index-cards"] button[kind="primary"] {{ border:2px solid #00a86b !important; }}
+[class*="st-key-market-index-cards"] button p {{ color:{text_fg} !important; }}
+[class*="st-key-market-index-cards"] button p {{ width:100%; line-height:1.25; margin:.12rem 0; text-align:left !important; }}
+[class*="st-key-market-index-cards"] button p:first-child {{ font-size:.86rem; font-weight:700; }}
+[class*="st-key-market-index-cards"] button p:nth-child(2) {{ font-size:1.12rem; font-weight:750; letter-spacing:-.02em; }}
 @media (max-width: 768px) {{
   .block-container {{ padding:0.7rem 0.7rem 2rem 0.7rem; }}
   .upstox-header {{ flex-wrap:wrap; gap:.35rem; }}
@@ -1317,6 +1371,18 @@ h1, h2, h3, h4 {{ color:{text_fg} !important; letter-spacing:-.025em; }}
   [data-testid="stSelectbox"] [data-baseweb="select"] > div {{ min-height:46px; }}
   [data-testid="stHorizontalBlock"] {{ flex-wrap:wrap; }}
   [data-testid="stHorizontalBlock"] [data-testid="column"] {{ width:50% !important; flex:1 1 50% !important; min-width:50% !important; }}
+  [class*="st-key-market-index-cards"] [data-testid="stHorizontalBlock"] {{
+    display:flex !important; flex-wrap:nowrap !important; overflow-x:auto !important; overflow-y:hidden !important;
+    gap:.55rem; padding:0 .05rem .55rem; -webkit-overflow-scrolling:touch; overscroll-behavior-x:contain;
+    scroll-snap-type:x mandatory; touch-action:pan-x;
+  }}
+  [class*="st-key-market-index-cards"] [data-testid="stColumn"] {{
+    width:clamp(138px, 39vw, 205px) !important; min-width:clamp(138px, 39vw, 205px) !important;
+    max-width:clamp(138px, 39vw, 205px) !important; flex:0 0 clamp(138px, 39vw, 205px) !important;
+  }}
+  [class*="st-key-market-index-cards"] button {{ min-height:120px; padding:12px; }}
+  [class*="st-key-market-index-cards"] [data-testid="stHorizontalBlock"]::-webkit-scrollbar {{ height:3px; }}
+  [class*="st-key-market-index-cards"] [data-testid="stHorizontalBlock"]::-webkit-scrollbar-thumb {{ background:{border_color}; border-radius:99px; }}
   [class*="st-key-chart-and-ai-panel"] [data-testid="stHorizontalBlock"] [data-testid="column"] {{ width:100% !important; flex:1 1 100% !important; min-width:100% !important; }}
   [data-testid="stMetric"] {{ padding:10px 11px; }}
   [data-testid="stMetricValue"] {{ font-size:clamp(1.1rem, 5vw, 1.35rem); white-space:normal; overflow-wrap:anywhere; line-height:1.2; }}
