@@ -1,0 +1,142 @@
+{
+  "trained_at": "2026-12-05T20:41:33.752087+05:30",
+  "training_window_sessions": "all_available",
+  "training_scope": "all_available",
+  "model_feature_version": 2,
+  "target_definition": "next candle closes up versus down",
+  "baseline_definition": "best chronological majority-rate or 60/40 previous-candle momentum baseline",
+  "minimum_accuracy_edge": 0.01,
+  "minimum_brier_gain": 0.005,
+  "data_source": "Upstox V3",
+  "indexes": {
+    "NIFTY": {
+      "daily": {
+        "status": "NO_VALIDATED_EDGE",
+        "rows": 6664,
+        "accuracy": 53.88,
+        "baseline_accuracy": 54.33,
+        "brier": 0.2491,
+        "baseline_brier": 0.2494,
+        "accuracy_edge": -0.45,
+        "brier_gain": 0.0003,
+        "training_sessions": 6664,
+        "training_start": "2000-01-03 00:00:00+05:30",
+        "training_end": "2026-12-04 00:00:00+05:30",
+        "training_window_sessions": "all_available",
+        "training_start_requested": "2000-01-01"
+      },
+      "1h": {
+        "status": "NO_VALIDATED_EDGE",
+        "rows": 8510,
+        "accuracy": 51.14,
+        "baseline_accuracy": 51.01,
+        "brier": 0.2514,
+        "baseline_brier": 0.2502,
+        "accuracy_edge": 0.13,
+        "brier_gain": -0.0013,
+        "training_sessions": 1221,
+        "training_start": "2022-01-03 09:15:00+05:30",
+        "training_end": "2026-12-04 15:15:00+05:30",
+        "training_window_sessions": "all_available",
+        "training_start_requested": "2022-01-01"
+      },
+      "15m": {
+        "status": "NO_VALIDATED_EDGE",
+        "rows": 30479,
+        "accuracy": 51.16,
+        "baseline_accuracy": 50.55,
+        "brier": 0.2501,
+        "baseline_brier": 0.2501,
+        "accuracy_edge": 0.61,
+        "brier_gain": -0.0,
+        "training_sessions": 1221,
+        "training_start": "2022-01-03 09:15:00+05:30",
+        "training_end": "2026-12-04 15:15:00+05:30",
+        "training_window_sessions": "all_available",
+        "training_start_requested": "2022-01-01"
+      }
+    },
+    "BANKNIFTY": {
+      "daily": {
+        "status": "NO_VALIDATED_EDGE",
+        "rows": 6650,
+        "accuracy": 51.18,
+        "baseline_accuracy": 52.71,
+        "brier": 0.2518,
+        "baseline_brier": 0.2493,
+        "accuracy_edge": -1.53,
+        "brier_gain": -0.0025,
+        "training_sessions": 6650,
+        "training_start": "2000-01-03 00:00:00+05:30",
+        "training_end": "2026-12-04 00:00:00+05:30",
+        "training_window_sessions": "all_available",
+        "training_start_requested": "2000-01-01"
+      },
+      "1h": {
+        "status": "INSUFFICIENT_DATA_FOR_VALIDATION",
+        "rows": 0,
+        "training_sessions": 0,
+        "training_start": null,
+        "training_end": null,
+        "training_window_sessions": "all_available",
+        "training_start_requested": "2022-01-01"
+      },
+      "15m": {
+        "status": "INSUFFICIENT_DATA_FOR_VALIDATION",
+        "rows": 0,
+        "training_sessions": 0,
+        "training_start": null,
+        "training_end": null,
+        "training_window_sessions": "all_available",
+        "training_start_requested": "2022-01-01"
+      }
+    },
+    "SENSEX": {
+      "daily": {
+        "status": "NO_VALIDATED_EDGE",
+        "rows": 6664,
+        "accuracy": 52.12,
+        "baseline_accuracy": 53.01,
+        "brier": 0.2492,
+        "baseline_brier": 0.25,
+        "accuracy_edge": -0.89,
+        "brier_gain": 0.0008,
+        "training_sessions": 6664,
+        "training_start": "2000-01-03 00:00:00+05:30",
+        "training_end": "2026-12-04 00:00:00+05:30",
+        "training_window_sessions": "all_available",
+        "training_start_requested": "2000-01-01"
+      },
+      "1h": {
+        "status": "NO_VALIDATED_EDGE",
+        "rows": 8511,
+        "accuracy": 51.51,
+        "baseline_accuracy": 51.02,
+        "brier": 0.25,
+        "baseline_brier": 0.2502,
+        "accuracy_edge": 0.49,
+        "brier_gain": 0.0002,
+        "training_sessions": 1222,
+        "training_start": "2022-01-03 09:15:00+05:30",
+        "training_end": "2026-12-04 15:15:00+05:30",
+        "training_window_sessions": "all_available",
+        "training_start_requested": "2022-01-01"
+      },
+      "15m": {
+        "status": "NO_VALIDATED_EDGE",
+        "rows": 30477,
+        "accuracy": 50.48,
+        "baseline_accuracy": 49.97,
+        "brier": 0.2505,
+        "baseline_brier": 0.2502,
+        "accuracy_edge": 0.5,
+        "brier_gain": -0.0004,
+        "training_sessions": 1222,
+        "training_start": "2022-01-03 09:15:00+05:30",
+        "training_end": "2026-12-04 15:15:00+05:30",
+        "training_window_sessions": "all_available",
+        "training_start_requested": "2022-01-01"
+      }
+    }
+  }
+}

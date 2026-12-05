@@ -235,7 +235,7 @@ def main():
             try:
                 result = train_one(symbol, ticker, timeframe, interval)
                 results["indexes"][symbol][timeframe] = result
-                if result.get("status") not in {"SUCCESS", "DATA_ERROR"}:
+                if result.get("status") == "NO_VALIDATED_EDGE":
                     artifact_path = os.path.join("models", f"{symbol}_{timeframe}_ensemble.joblib")
                     if os.path.exists(artifact_path):
                         os.remove(artifact_path)
@@ -243,8 +243,16 @@ def main():
                 results["indexes"][symbol][timeframe] = {"status": "DATA_ERROR", "detail": str(exc)[:300]}
 
     os.makedirs("models", exist_ok=True)
-    with open(os.path.join("models", "training_meta.json"), "w", encoding="utf-8") as handle:
+    complete_history = all(
+        metrics.get("rows", 0) > 0
+        for timeframes in results["indexes"].values()
+        for metrics in timeframes.values()
+    )
+    metadata_name = "training_meta.json" if complete_history else "training_attempt_meta.json"
+    with open(os.path.join("models", metadata_name), "w", encoding="utf-8") as handle:
         json.dump(results, handle, indent=2)
+    if not complete_history:
+        print("Historical data was incomplete; retained the last complete training metadata.")
     print(json.dumps(results, indent=2))
 
 
