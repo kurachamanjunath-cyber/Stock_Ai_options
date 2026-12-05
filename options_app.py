@@ -1368,9 +1368,18 @@ h1, h2, h3, h4 {{ color:{text_fg} !important; letter-spacing:-.025em; }}
 [class*="st-key-market-index-cards"] button p:nth-child(4) {{ font-size:.68rem; color:{muted_fg} !important; }}
 @media (max-width: 768px) {{
   .block-container {{ width:100%; max-width:100%; padding:0.65rem 0.6rem 2rem; }}
+  [data-testid="stHeader"] {{ display:none !important; }}
   [data-testid="stToolbar"], div.stDeployButton {{ display:none !important; }}
   .upstox-header {{ flex-wrap:wrap; gap:.35rem; }}
-  .upstox-title {{ font-size:1.25rem; }}
+  .upstox-title {{ font-size:clamp(1.12rem, 5vw, 1.25rem); line-height:1.2; }}
+  .upstox-live {{ font-size:.7rem; padding:.28rem .55rem; }}
+  h1 {{ font-size:1.6rem !important; line-height:1.18; }}
+  h2 {{ font-size:1.4rem !important; line-height:1.2; }}
+  h3 {{ font-size:1.25rem !important; line-height:1.22; }}
+  h4 {{ font-size:1.12rem !important; line-height:1.25; }}
+  [data-testid="stCaptionContainer"], [data-testid="stCaptionContainer"] p {{ font-size:.82rem !important; line-height:1.4; }}
+  [data-testid="stMetricLabel"] {{ font-size:.8rem !important; }}
+  [data-testid="stMetricDelta"] {{ font-size:.76rem !important; }}
   [data-testid="stSelectbox"] {{ width:100%; }}
   [data-testid="stSelectbox"] label, [data-testid="stSelectbox"] [data-baseweb="select"] {{ font-size:1rem !important; }}
   [data-testid="stSelectbox"] [data-baseweb="select"] > div {{ min-height:46px; }}
@@ -1387,9 +1396,10 @@ h1, h2, h3, h4 {{ color:{text_fg} !important; letter-spacing:-.025em; }}
   }}
   [class*="st-key-market-index-cards"] button {{ min-height:104px; padding:9px 8px; }}
   [class*="st-key-market-index-cards"] button p {{ margin:.08rem 0; }}
-  [class*="st-key-market-index-cards"] button p:first-child {{ font-size:.76rem; }}
-  [class*="st-key-market-index-cards"] button p:nth-child(2) {{ font-size:.88rem; }}
-  [class*="st-key-market-index-cards"] button p:nth-child(3) {{ font-size:.68rem; }}
+  [class*="st-key-market-index-cards"] button p:first-child {{ font-size:.8rem; }}
+  [class*="st-key-market-index-cards"] button p:nth-child(2) {{ font-size:.9rem; }}
+  [class*="st-key-market-index-cards"] button p:nth-child(3) {{ font-size:.74rem; }}
+  [class*="st-key-market-index-cards"] button p:nth-child(4) {{ font-size:.72rem; }}
   [class*="st-key-market-index-cards"] [data-testid="stHorizontalBlock"]::-webkit-scrollbar {{ height:3px; }}
   [class*="st-key-market-index-cards"] [data-testid="stHorizontalBlock"]::-webkit-scrollbar-thumb {{ background:{border_color}; border-radius:99px; }}
   [class*="st-key-chart-and-ai-panel"] [data-testid="stHorizontalBlock"] [data-testid="stColumn"] {{ width:100% !important; flex:1 1 100% !important; min-width:100% !important; }}
@@ -1399,9 +1409,10 @@ h1, h2, h3, h4 {{ color:{text_fg} !important; letter-spacing:-.025em; }}
   [data-testid="stMetricValue"] {{ font-size:clamp(1.1rem, 5vw, 1.35rem); white-space:normal; overflow-wrap:anywhere; line-height:1.2; }}
   [data-testid="stRadio"] [role="radiogroup"] {{ flex-wrap:nowrap !important; gap:.2rem; overflow-x:auto; overflow-y:hidden; justify-content:flex-start; -webkit-overflow-scrolling:touch; scrollbar-width:none; }}
   [data-testid="stRadio"] [role="radiogroup"]::-webkit-scrollbar {{ display:none; }}
-  [data-testid="stRadio"] label {{ white-space:nowrap; flex:0 0 auto; min-height:42px; padding:0 .25rem; }}
-  [data-testid="stRadio"] label p {{ color:{text_fg} !important; font-size:.82rem; font-weight:650; }}
+  [data-testid="stRadio"] label {{ white-space:nowrap; flex:0 0 auto; min-height:44px; padding:0 .25rem; }}
+  [data-testid="stRadio"] label p {{ color:{text_fg} !important; font-size:.85rem; font-weight:650; }}
   [data-testid="stRadio"] input, [data-testid="stCheckbox"] input {{ accent-color:#00a86b; }}
+  [data-testid="stCheckbox"] label {{ min-height:42px; }}
   [data-testid="stCheckbox"] label p {{ color:{muted_fg} !important; font-size:.82rem; }}
   [data-testid="stDataFrame"] {{ max-width:100%; overflow-x:auto; }}
 }}
