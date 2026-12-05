@@ -598,24 +598,24 @@ def render_index_cards():
             if safe_float(tick.get("price")) > 0 and tick_age <= 10:
                 price = safe_float(tick.get("price"))
                 change = safe_float(tick.get("change_percent"))
-                state = f"LIVE STREAM · {quote_time_label(tick.get('timestamp'))}"
+                state = f"STREAM · {quote_time_label(tick.get('timestamp'))[:5]}"
             elif safe_float(fallback.get("price")) > 0 and quote_age <= 45:
                 price = safe_float(fallback.get("price"))
                 change = safe_float(fallback.get("change_percent"))
-                state = f"LIVE QUOTE · {quote_time_label(fallback.get('timestamp'))}"
+                state = f"QUOTE · {quote_time_label(fallback.get('timestamp'))[:5]}"
             elif safe_float(fallback.get("price")) > 0 and not nse_market_is_live() and quote_age <= 36 * 3600:
                 price = safe_float(fallback.get("price"))
                 change = safe_float(fallback.get("change_percent"))
-                state = f"LAST QUOTE · {quote_time_label(fallback.get('timestamp'))}"
+                state = f"LAST · {quote_time_label(fallback.get('timestamp'))[:5]}"
             else:
                 price = 0.0
                 change = 0.0
-                state = "LIVE DATA WAITING"
+                state = "WAITING"
 
             label = (
                 f"**{card_symbol}**\n\n"
                 f"{'₹' + format(price, ',.2f') if price else '₹—'}\n\n"
-                f"{change:+.2f}% · {state}" if price else
+                f"{change:+.2f}%\n\n{state}" if price else
                 f"**{card_symbol}**\n\n₹—\n\n{state}"
             )
             if card.button(label, key=f"market_index_{card_symbol}", width="stretch",
@@ -985,11 +985,12 @@ def render_price_chart(symbol, analysis):
 
     last = frame.iloc[-1]
     dark_mode = st.session_state.get("dark_mode", True)
-    controls = st.columns(4)
-    show_ema9 = controls[0].checkbox("EMA 9", value=True, key=f"chart_ema9_{symbol}")
-    show_ema21 = controls[1].checkbox("EMA 21", value=True, key=f"chart_ema21_{symbol}")
-    show_volume = controls[2].checkbox("Volume", value=True, key=f"chart_volume_{symbol}")
-    show_rsi = controls[3].checkbox("RSI", value=False, key=f"chart_rsi_{symbol}")
+    with st.container(key=f"chart-controls-{symbol}"):
+        controls = st.columns(4, gap="small")
+        show_ema9 = controls[0].checkbox("EMA 9", value=True, key=f"chart_ema9_{symbol}")
+        show_ema21 = controls[1].checkbox("EMA 21", value=True, key=f"chart_ema21_{symbol}")
+        show_volume = controls[2].checkbox("Volume", value=True, key=f"chart_volume_{symbol}")
+        show_rsi = controls[3].checkbox("RSI", value=False, key=f"chart_rsi_{symbol}")
 
     support = resistance = None
     if calculate_support_resistance and {"High", "Low", "Close"}.issubset(frame.columns):
@@ -1333,6 +1334,7 @@ st.markdown(f"""
 <style>
 [data-testid="stAppViewContainer"] {{ background:{page_bg}; color:{text_fg}; }}
 [data-testid="stHeader"] {{ background:{header_bg}; }}
+[data-testid="stToolbar"], div.stDeployButton {{ display:none !important; }}
 [data-testid="stSidebar"] {{ background:{card_bg}; border-right:1px solid {border_color}; }}
 [data-testid="stSidebar"] [data-testid="stMarkdownContainer"] p {{ color:{muted_fg}; }}
 .block-container {{ max-width:1280px; padding-top:1.1rem; padding-bottom:3rem; }}
@@ -1352,6 +1354,7 @@ div.stButton > button:hover {{ border-color:#00a86b; color:#008f68; }}
 section[data-testid="stSidebar"] .block-container {{ padding-top:1.25rem; }}
 h1, h2, h3, h4 {{ color:{text_fg} !important; letter-spacing:-.025em; }}
 [data-testid="stCaptionContainer"] {{ color:{muted_fg}; }}
+[data-testid="stSelectbox"] label, [data-testid="stRadio"] label, [data-testid="stCheckbox"] label {{ color:{muted_fg} !important; }}
 [class*="st-key-market-index-cards"] button {{
   min-height:116px; height:100%; padding:14px; text-align:left !important; justify-content:flex-start; align-items:flex-start;
   white-space:normal; overflow-wrap:anywhere; border-radius:14px; scroll-snap-align:start;
@@ -1362,8 +1365,10 @@ h1, h2, h3, h4 {{ color:{text_fg} !important; letter-spacing:-.025em; }}
 [class*="st-key-market-index-cards"] button p {{ width:100%; line-height:1.25; margin:.12rem 0; text-align:left !important; }}
 [class*="st-key-market-index-cards"] button p:first-child {{ font-size:.86rem; font-weight:700; }}
 [class*="st-key-market-index-cards"] button p:nth-child(2) {{ font-size:1.12rem; font-weight:750; letter-spacing:-.02em; }}
+[class*="st-key-market-index-cards"] button p:nth-child(4) {{ font-size:.68rem; color:{muted_fg} !important; }}
 @media (max-width: 768px) {{
-  .block-container {{ padding:0.7rem 0.7rem 2rem 0.7rem; }}
+  .block-container {{ width:100%; max-width:100%; padding:0.65rem 0.6rem 2rem; }}
+  [data-testid="stToolbar"], div.stDeployButton {{ display:none !important; }}
   .upstox-header {{ flex-wrap:wrap; gap:.35rem; }}
   .upstox-title {{ font-size:1.25rem; }}
   [data-testid="stSelectbox"] {{ width:100%; }}
@@ -1377,18 +1382,27 @@ h1, h2, h3, h4 {{ color:{text_fg} !important; letter-spacing:-.025em; }}
     scroll-snap-type:x mandatory; touch-action:pan-x;
   }}
   [class*="st-key-market-index-cards"] div[data-testid="stHorizontalBlock"] > div[data-testid="stColumn"] {{
-    width:clamp(138px, 39vw, 205px) !important; min-width:clamp(138px, 39vw, 205px) !important;
-    max-width:clamp(138px, 39vw, 205px) !important; flex:0 0 clamp(138px, 39vw, 205px) !important;
+    width:clamp(104px, 29vw, 145px) !important; min-width:clamp(104px, 29vw, 145px) !important;
+    max-width:clamp(104px, 29vw, 145px) !important; flex:0 0 clamp(104px, 29vw, 145px) !important;
   }}
-  [class*="st-key-market-index-cards"] button {{ min-height:120px; padding:12px; }}
+  [class*="st-key-market-index-cards"] button {{ min-height:104px; padding:9px 8px; }}
+  [class*="st-key-market-index-cards"] button p {{ margin:.08rem 0; }}
+  [class*="st-key-market-index-cards"] button p:first-child {{ font-size:.76rem; }}
+  [class*="st-key-market-index-cards"] button p:nth-child(2) {{ font-size:.88rem; }}
+  [class*="st-key-market-index-cards"] button p:nth-child(3) {{ font-size:.68rem; }}
   [class*="st-key-market-index-cards"] [data-testid="stHorizontalBlock"]::-webkit-scrollbar {{ height:3px; }}
   [class*="st-key-market-index-cards"] [data-testid="stHorizontalBlock"]::-webkit-scrollbar-thumb {{ background:{border_color}; border-radius:99px; }}
   [class*="st-key-chart-and-ai-panel"] [data-testid="stHorizontalBlock"] [data-testid="stColumn"] {{ width:100% !important; flex:1 1 100% !important; min-width:100% !important; }}
+  [class*="st-key-chart-controls-"] div[data-testid="stHorizontalBlock"] {{ flex-wrap:nowrap !important; gap:.2rem !important; }}
+  [class*="st-key-chart-controls-"] div[data-testid="stHorizontalBlock"] > div[data-testid="stColumn"] {{ width:25% !important; max-width:25% !important; min-width:0 !important; flex:0 0 25% !important; }}
   [data-testid="stMetric"] {{ padding:10px 11px; }}
   [data-testid="stMetricValue"] {{ font-size:clamp(1.1rem, 5vw, 1.35rem); white-space:normal; overflow-wrap:anywhere; line-height:1.2; }}
   [data-testid="stRadio"] [role="radiogroup"] {{ flex-wrap:nowrap !important; gap:.2rem; overflow-x:auto; overflow-y:hidden; justify-content:flex-start; -webkit-overflow-scrolling:touch; scrollbar-width:none; }}
   [data-testid="stRadio"] [role="radiogroup"]::-webkit-scrollbar {{ display:none; }}
-  [data-testid="stRadio"] label {{ white-space:nowrap; flex:0 0 auto; }}
+  [data-testid="stRadio"] label {{ white-space:nowrap; flex:0 0 auto; min-height:42px; padding:0 .25rem; }}
+  [data-testid="stRadio"] label p {{ color:{text_fg} !important; font-size:.82rem; font-weight:650; }}
+  [data-testid="stRadio"] input, [data-testid="stCheckbox"] input {{ accent-color:#00a86b; }}
+  [data-testid="stCheckbox"] label p {{ color:{muted_fg} !important; font-size:.82rem; }}
   [data-testid="stDataFrame"] {{ max-width:100%; overflow-x:auto; }}
 }}
 </style>
