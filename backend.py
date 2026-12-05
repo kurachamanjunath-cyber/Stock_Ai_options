@@ -138,10 +138,13 @@ def get_quote(symbol: str):
 
 
 @app.get("/api/history/{symbol}")
-def get_history(symbol: str):
+def get_history(symbol: str, interval: str = "1m", days: int = 5):
     symbol = symbol.upper()
+    if interval not in {"1m", "5m", "15m", "30m", "1h", "1d"}:
+        return {"error": "Unsupported candle interval", "interval": interval}
+    days = min(max(int(days), 1), 365)
     client = UpstoxClient(access_token=configured_access_token())
-    frame = client.get_history(symbol, interval="1m", days=5)
+    frame = client.get_history(symbol, interval=interval, days=days)
     if frame is None or frame.empty:
         return {"error": "Upstox V3 history unavailable", "symbol": symbol}
 
@@ -155,7 +158,7 @@ def get_history(symbol: str):
             "close": float(row.get("Close", 0)),
             "volume": int(row.get("Volume", 0)),
         })
-    return {"symbol": symbol, "source": "Upstox V3 historical candles", "records": records}
+    return {"symbol": symbol, "source": "Upstox V3 historical candles", "interval": interval, "days": days, "records": records}
 
 
 @app.get("/api/option-chain/{symbol}")

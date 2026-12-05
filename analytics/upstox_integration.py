@@ -13,6 +13,7 @@ import csv
 import gzip
 import os
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 from io import BytesIO
 from typing import Dict, Optional
 
@@ -205,40 +206,50 @@ class UpstoxClient:
             "1d": ("days", "1"),
         }
         unit, interval_value = interval_map.get(interval, ("minutes", "1"))
-        now = datetime.now()
-        to_date = now.strftime("%Y-%m-%d")
-        from_date = (now - timedelta(days=days)).strftime("%Y-%m-%d")
+        now = datetime.now(ZoneInfo("Asia/Kolkata"))
+        from_date = (now - timedelta(days=days)).date()
+        to_date = now.date()
+        if unit == "minutes" and int(interval_value) <= 15:
+            request_window_days = 28
+        elif unit in {"minutes", "hours"}:
+            request_window_days = 80
+        else:
+            request_window_days = 3650
 
         try:
-            response = requests.get(
-                f"{self.BASE_URL}/historical-candle/{instrument_key}/{unit}/{interval_value}/{to_date}/{from_date}",
-                headers=self.headers,
-                timeout=8,
-            )
-            if response.status_code != 200:
-                print(f"Upstox history error {response.status_code}: {response.text[:200]}")
-                return None
-            candles = (response.json().get("data") or {}).get("candles") or []
             rows = []
-            for candle in candles:
-                if not isinstance(candle, list) or len(candle) < 5:
-                    continue
-                ts, op, high, low, close = candle[:5]
-                volume = candle[5] if len(candle) > 5 else 0
-                oi = candle[6] if len(candle) > 6 else 0
-                rows.append({
-                    "DateTime": pd.to_datetime(ts),
-                    "Open": float(op),
-                    "High": float(high),
-                    "Low": float(low),
-                    "Close": float(close),
-                    "Volume": int(float(volume or 0)),
-                    "OI": int(float(oi or 0)),
-                })
+            window_end = to_date
+            while window_end >= from_date:
+                window_start = max(from_date, window_end - timedelta(days=request_window_days - 1))
+                response = requests.get(
+                    f"{self.BASE_URL}/historical-candle/{instrument_key}/{unit}/{interval_value}/{window_end}/{window_start}",
+                    headers=self.headers,
+                    timeout=8,
+                )
+                if response.status_code != 200:
+                    print(f"Upstox history error {response.status_code}: {response.text[:200]}")
+                    return None
+                candles = (response.json().get("data") or {}).get("candles") or []
+                for candle in candles:
+                    if not isinstance(candle, list) or len(candle) < 5:
+                        continue
+                    ts, op, high, low, close = candle[:5]
+                    volume = candle[5] if len(candle) > 5 else 0
+                    oi = candle[6] if len(candle) > 6 else 0
+                    rows.append({
+                        "DateTime": pd.to_datetime(ts),
+                        "Open": float(op),
+                        "High": float(high),
+                        "Low": float(low),
+                        "Close": float(close),
+                        "Volume": int(float(volume or 0)),
+                        "OI": int(float(oi or 0)),
+                    })
+                window_end = window_start - timedelta(days=1)
             if not rows:
                 return None
             frame = pd.DataFrame(rows).dropna(subset=["Close"])
-            frame = frame.set_index("DateTime").sort_index()
+            frame = frame.drop_duplicates(subset=["DateTime"]).set_index("DateTime").sort_index()
             frame.attrs["source"] = "Upstox V3 historical candles"
             return frame
         except Exception as exc:
@@ -286,18 +297,26 @@ class UpstoxClient:
                     ask = float(market.get("ask_price") or 0)
                     ltp = float(market.get("ltp") or 0)
                     oi = int(float(market.get("oi") or 0))
+                    previous_oi = int(float(market.get("prev_oi") or market.get("previous_oi") or 0))
                     volume = int(float(market.get("volume") or 0))
-                    iv = float(contract.get("greeks", {}).get("iv") or contract.get("iv") or 0)
+                    greeks = contract.get("option_greeks") or contract.get("greeks") or {}
+                    iv = float(greeks.get("iv") or contract.get("iv") or 0)
                     if bid > 0 and ask > 0 and ask < bid:
                         continue
                     rows.append({
                         "Strike": strike,
                         "Option": option_type,
+                        "InstrumentKey": contract.get("instrument_key"),
                         "LTP": ltp,
                         "Bid": bid,
                         "Ask": ask,
                         "IV": iv,
+                        "Delta": float(greeks.get("delta") or 0),
+                        "Gamma": float(greeks.get("gamma") or 0),
+                        "Theta": float(greeks.get("theta") or 0),
+                        "Vega": float(greeks.get("vega") or 0),
                         "OpenInterest": oi,
+                        "PreviousOpenInterest": previous_oi,
                         "Volume": volume,
                         "Expiry": record_expiry,
                     })

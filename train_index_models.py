@@ -4,24 +4,32 @@ import argparse
 import json
 import os
 from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import joblib
 import numpy as np
 import pandas as pd
-import yfinance as yf
-from sklearn.ensemble import GradientBoostingClassifier, RandomForestClassifier
-from sklearn.linear_model import LogisticRegression
-from sklearn.pipeline import make_pipeline
-from sklearn.preprocessing import StandardScaler
+import requests
+from analytics.intelligence import (
+    MIN_MODEL_ACCURACY_EDGE, MIN_MODEL_BRIER_GAIN, MODEL_FEATURES,
+    MODEL_FEATURE_VERSION, directional_model_factories, enrich_ohlcv,
+)
+from analytics.upstox_integration import UpstoxClient
 
-from analytics.intelligence import enrich_ohlcv
+try:
+    from dotenv import load_dotenv
+    load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"), override=False)
+except Exception:
+    pass
 
-FEATURES = ["RET1", "RET5", "RET10", "RSI", "MACD", "MACD_SIGNAL", "VOL_Z", "BODY"]
+FEATURES = MODEL_FEATURES
 INDEXES = {
     "NIFTY": "^NSEI",
     "BANKNIFTY": "^NSEBANK",
     "SENSEX": "^BSESN",
 }
+INTRADAY_HISTORY_START = "2022-01-01"
+DAILY_HISTORY_START = "2000-01-01"
 
 
 def normalize_frame(frame):
@@ -36,68 +44,151 @@ def normalize_frame(frame):
     return frame.dropna(subset=["Close"])
 
 
-def factories():
-    return [
-        RandomForestClassifier(n_estimators=180, max_depth=6, min_samples_leaf=4, random_state=42, class_weight="balanced"),
-        GradientBoostingClassifier(n_estimators=160, learning_rate=0.025, max_depth=3, random_state=42),
-        make_pipeline(StandardScaler(), LogisticRegression(solver="liblinear", class_weight="balanced", max_iter=1000)),
-    ]
+def fetch_upstox_frame(symbol, interval, days):
+    backend_url = os.getenv("STOCK_AI_BACKEND_URL", "").rstrip("/")
+    # The app backend intentionally caps interactive history requests at one year;
+    # full-history training must query Upstox directly to avoid silent truncation.
+    if backend_url and days <= 365:
+        try:
+            response = requests.get(
+                f"{backend_url}/api/history/{symbol}",
+                params={"interval": interval, "days": days}, timeout=15,
+            )
+            if response.status_code == 200:
+                payload = response.json()
+                if payload.get("interval") == interval and payload.get("records"):
+                    frame = pd.DataFrame(payload["records"])
+                    frame["DateTime"] = pd.to_datetime(frame["timestamp"])
+                    frame = frame.rename(columns={"open": "Open", "high": "High", "low": "Low", "close": "Close", "volume": "Volume"})
+                    return normalize_frame(frame.set_index("DateTime").sort_index())
+        except Exception:
+            pass
+    client = UpstoxClient()
+    return normalize_frame(client.get_history(symbol, interval=interval, days=days))
 
 
-def train_one(symbol, ticker, timeframe, period, interval, live_frame=None):
-    frame = normalize_frame(yf.download(ticker, period=period, interval=interval, progress=False, threads=False, auto_adjust=False))
-    if live_frame is not None and not live_frame.empty:
-        live_columns = normalize_frame(live_frame.copy())
-        if not live_columns.empty:
-            frame = pd.concat([frame, live_columns], axis=0)
-            frame = frame.loc[:, ~frame.columns.duplicated()].copy()
-            frame = normalize_frame(frame)
-    if len(frame) < 180:
-        return {"status": "INSUFFICIENT_DATA", "rows": len(frame)}
+def train_one(symbol, ticker, timeframe, interval):
+    history_start = DAILY_HISTORY_START if timeframe == "daily" else INTRADAY_HISTORY_START
+    start_date = pd.Timestamp(history_start, tz="Asia/Kolkata")
+    days = max(1, (pd.Timestamp.now(tz="Asia/Kolkata").normalize() - start_date).days + 1)
+    frame = fetch_upstox_frame(symbol, interval, days=days)
+    if timeframe == "daily" and frame is not None and not frame.empty:
+        local_index = pd.DatetimeIndex(frame.index)
+        local_index = local_index.tz_localize("Asia/Kolkata") if local_index.tz is None else local_index.tz_convert("Asia/Kolkata")
+        frame = frame.copy()
+        frame["_session_date"] = local_index.date
+        frame = frame.loc[[day.weekday() < 5 for day in local_index.date]]
+        aggregations = {"Open": "first", "High": "max", "Low": "min", "Close": "last"}
+        if "Volume" in frame:
+            aggregations["Volume"] = "sum"
+        if "OI" in frame:
+            aggregations["OI"] = "last"
+        frame = frame.groupby("_session_date", sort=True).agg(aggregations)
+        frame.index = pd.DatetimeIndex(frame.index).tz_localize("Asia/Kolkata")
+    training_dates = pd.DatetimeIndex(frame.index)
+    session_count = len(set((training_dates.tz_localize("Asia/Kolkata") if training_dates.tz is None else training_dates.tz_convert("Asia/Kolkata")).date)) if len(frame) else 0
+    date_range = {
+        "training_sessions": session_count,
+        "training_start": str(frame.index[0]) if len(frame) else None,
+        "training_end": str(frame.index[-1]) if len(frame) else None,
+        "training_window_sessions": "all_available",
+        "training_start_requested": history_start,
+    }
+    if session_count < 30 or len(frame) < 180:
+        return {"status": "INSUFFICIENT_DATA_FOR_VALIDATION", "rows": len(frame), **date_range}
 
     frame = enrich_ohlcv(frame)
     close = pd.to_numeric(frame["Close"], errors="coerce")
-    threshold = close.pct_change().abs().rolling(30).median().shift(1)
-    threshold = threshold.fillna(max(0.0003, float(close.pct_change().abs().median() or 0.0003)))
-    frame["target"] = (close.shift(-1) > close * (1 + threshold.clip(lower=0.0003))).astype(int)
+    next_close = close.shift(-1)
+    frame["target"] = np.where(next_close.notna(), (next_close > close).astype(float), np.nan)
 
-    valid = frame[FEATURES + ["target"]].replace([np.inf, -np.inf], np.nan).dropna().iloc[:-1]
+    valid = frame[FEATURES + ["target"]].replace([np.inf, -np.inf], np.nan).dropna()
     if len(valid) < 140 or valid["target"].nunique() < 2:
-        return {"status": "NO_DIRECTIONAL_VARIATION", "rows": len(frame)}
+        return {"status": "NO_DIRECTIONAL_VARIATION", "rows": len(frame), **date_range}
 
     fold_scores = []
+    fold_baseline_accuracies = []
+    fold_briers = []
+    fold_brier_baselines = []
     for edge in (0.70, 0.80, 0.90):
         split = int(len(valid) * edge)
         train = valid.iloc[:split]
         test = valid.iloc[split:]
         if len(train) < 80 or len(test) < 12:
             continue
-        for model in factories():
+        prior_up = float(train["target"].mean())
+        model_probabilities = []
+        for model in directional_model_factories():
             try:
                 model.fit(train[FEATURES], train["target"])
-                fold_scores.append(float(model.score(test[FEATURES], test["target"])))
+                probabilities = model.predict_proba(test[FEATURES])
+                classes = list(model.classes_)
+                model_probabilities.append(probabilities[:, classes.index(1)] if 1 in classes else np.zeros(len(test)))
             except Exception:
                 continue
+        if not model_probabilities:
+            continue
+        ensemble_up = np.mean(np.vstack(model_probabilities), axis=0)
+        test_labels = test["target"].to_numpy()
+        fold_scores.append(float(np.mean((ensemble_up >= 0.5) == test_labels)))
+        fold_briers.append(float(np.mean((ensemble_up - test_labels) ** 2)))
+        prior_probabilities = np.full(len(test), prior_up)
+        momentum_probabilities = np.where(test["RET1"].to_numpy() >= 0, 0.60, 0.40)
+        majority_prediction = int(prior_up >= 0.5)
+        momentum_prediction = (momentum_probabilities >= 0.5).astype(int)
+        fold_baseline_accuracies.append(max(float(np.mean(test_labels == majority_prediction)),
+                                            float(np.mean(test_labels == momentum_prediction))))
+        fold_brier_baselines.append(min(float(np.mean((prior_probabilities - test_labels) ** 2)),
+                                        float(np.mean((momentum_probabilities - test_labels) ** 2))))
 
     trained_models = []
     probabilities = []
     latest = frame[FEATURES].iloc[-1:].replace([np.inf, -np.inf], np.nan).fillna(valid[FEATURES].median())
-    for model in factories():
+    for model in directional_model_factories():
         try:
             model.fit(valid[FEATURES], valid["target"])
             trained_models.append(model)
-            probabilities.append(float(model.predict_proba(latest)[0][1]))
+            prediction = model.predict_proba(latest)[0]
+            classes = list(model.classes_)
+            probabilities.append(float(prediction[classes.index(1)]) if 1 in classes else 0.0)
         except Exception:
             continue
 
-    if not trained_models:
-        return {"status": "MODEL_ERROR", "rows": len(frame)}
+    if not trained_models or not fold_scores or not fold_briers:
+        return {"status": "MODEL_ERROR", "rows": len(frame), **date_range}
+
+    holdout_accuracy = float(np.mean(fold_scores))
+    baseline_accuracy = float(np.mean(fold_baseline_accuracies)) if fold_baseline_accuracies else 1.0
+    holdout_brier = float(np.mean(fold_briers))
+    baseline_brier = float(np.mean(fold_brier_baselines)) if fold_brier_baselines else 1.0
+    accuracy_edge = holdout_accuracy - baseline_accuracy
+    brier_gain = baseline_brier - holdout_brier
+    if (accuracy_edge < MIN_MODEL_ACCURACY_EDGE or brier_gain < MIN_MODEL_BRIER_GAIN):
+        return {"status": "NO_VALIDATED_EDGE", "rows": len(frame), "accuracy": round(holdout_accuracy * 100, 2),
+                "baseline_accuracy": round(baseline_accuracy * 100, 2),
+                "brier": round(holdout_brier, 4), "baseline_brier": round(baseline_brier, 4),
+                "accuracy_edge": round(accuracy_edge * 100, 2), "brier_gain": round(brier_gain, 4), **date_range}
 
     os.makedirs("models", exist_ok=True)
     artifact = {
         "models": trained_models,
         "features": FEATURES,
-        "accuracy": float(np.mean(fold_scores)) if fold_scores else 0.0,
+        "model_feature_version": MODEL_FEATURE_VERSION,
+        "target_definition": "next candle closes up versus down",
+        "accuracy": holdout_accuracy,
+        "accuracy_edge": accuracy_edge,
+        "baseline_accuracy": baseline_accuracy,
+        "brier": holdout_brier,
+        "baseline_brier": baseline_brier,
+        "minimum_accuracy_edge": MIN_MODEL_ACCURACY_EDGE,
+        "minimum_brier_gain": MIN_MODEL_BRIER_GAIN,
+        "validation_status": "VALIDATED",
+        "training_window_sessions": "all_available",
+        "training_scope": "all_available",
+        "training_sessions": session_count,
+        "training_start": date_range["training_start"],
+        "training_end": date_range["training_end"],
+        "data_source": "Upstox V3",
         "probability_up": float(np.mean(probabilities)),
         "trained_at": datetime.now().isoformat(),
         "rows": len(frame),
@@ -112,43 +203,44 @@ def train_one(symbol, ticker, timeframe, period, interval, live_frame=None):
         "artifact": path,
         "rows": len(frame),
         "accuracy": round(artifact["accuracy"] * 100, 2),
+        "baseline_accuracy": round(baseline_accuracy * 100, 2),
+        "brier": round(holdout_brier, 4),
+        "baseline_brier": round(baseline_brier, 4),
+        "accuracy_edge": round(accuracy_edge * 100, 2),
+        "brier_gain": round(brier_gain, 4),
         "probability_up": round(artifact["probability_up"] * 100, 2),
+        **date_range,
     }
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Train rolling index-direction models")
-    parser.add_argument("--live-snapshot", default=None, help="JSON file containing live OHLCV frames")
-    args = parser.parse_args()
-
-    live_snapshot = None
-    if args.live_snapshot:
-        try:
-            with open(args.live_snapshot, "r", encoding="utf-8") as handle:
-                live_snapshot = json.load(handle)
-        except Exception:
-            live_snapshot = None
-
-    live_symbol = live_snapshot.get("symbol") if isinstance(live_snapshot, dict) else None
-    live_frames = live_snapshot.get("frames", {}) if isinstance(live_snapshot, dict) else {}
-
-    live_supported = bool(live_symbol in INDEXES)
-    results = {"trained_at": datetime.now().isoformat(), "live_data_integrated": live_supported, "indexes": {}}
+    argparse.ArgumentParser(description="Train index models on all available Upstox V3 candle history").parse_args()
+    results = {"trained_at": datetime.now(ZoneInfo("Asia/Kolkata")).isoformat(),
+               "training_window_sessions": "all_available", "training_scope": "all_available",
+               "model_feature_version": MODEL_FEATURE_VERSION,
+               "target_definition": "next candle closes up versus down",
+               "baseline_definition": "best chronological majority-rate or 60/40 previous-candle momentum baseline",
+               "minimum_accuracy_edge": MIN_MODEL_ACCURACY_EDGE,
+               "minimum_brier_gain": MIN_MODEL_BRIER_GAIN,
+               "data_source": "Upstox V3", "indexes": {}}
     configurations = {
-        "daily": ("2y", "1d"),
-        "1h": ("60d", "1h"),
-        "15m": ("60d", "15m"),
+        "daily": "1d",
+        "1h": "1h",
+        "15m": "15m",
     }
 
     for symbol, ticker in INDEXES.items():
         results["indexes"][symbol] = {}
-        for timeframe, (period, interval) in configurations.items():
-            live_frame = None
-            if symbol == live_symbol and timeframe in live_frames:
-                live_frame = pd.DataFrame(live_frames[timeframe])
-            results["indexes"][symbol][timeframe] = train_one(
-                symbol, ticker, timeframe, period, interval, live_frame=live_frame
-            )
+        for timeframe, interval in configurations.items():
+            try:
+                result = train_one(symbol, ticker, timeframe, interval)
+                results["indexes"][symbol][timeframe] = result
+                if result.get("status") not in {"SUCCESS", "DATA_ERROR"}:
+                    artifact_path = os.path.join("models", f"{symbol}_{timeframe}_ensemble.joblib")
+                    if os.path.exists(artifact_path):
+                        os.remove(artifact_path)
+            except Exception as exc:
+                results["indexes"][symbol][timeframe] = {"status": "DATA_ERROR", "detail": str(exc)[:300]}
 
     os.makedirs("models", exist_ok=True)
     with open(os.path.join("models", "training_meta.json"), "w", encoding="utf-8") as handle:

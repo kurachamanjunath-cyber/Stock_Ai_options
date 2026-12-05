@@ -4,204 +4,93 @@ import numpy as np
 from typing import Dict, List, Tuple
 
 def detect_candlestick_patterns(data: pd.DataFrame, close_col: str = "Close") -> Dict:
-    """
-    Detect major candlestick patterns used by professional traders.
-    
-    Args:
-        data: OHLCV data with at least last 5 candles
-        close_col: Column name for close price
-    
-    Returns:
-        Dict with detected patterns and confidence scores
-    """
+    """Describe the latest OHLC candle and context; strength is heuristic, not probability."""
     try:
-        if len(data) < 5:
-            return {
-                "patterns": [],
-                "current_pattern": "INSUFFICIENT_DATA",
-                "confidence": 0,
-                "signal": "HOLD"
-            }
-        
-        # Get last candles
-        o = data["Open"].values
-        h = data["High"].values
-        l = data["Low"].values
-        c = data[close_col].values
-        v = data["Volume"].values if "Volume" in data.columns else np.ones(len(data))
-        
-        patterns = []
-        current_pattern = None
-        confidence = 0
-        signal = "NEUTRAL"
-        pattern_direction = None
-        
-        # Calculate trend using simple moving averages
-        sma_10 = c[-10:].mean() if len(c) >= 10 else c.mean()
-        sma_20 = c[-20:].mean() if len(c) >= 20 else c.mean()
-        current_price = c[-1]
-        
-        # Determine overall trend
-        trend = "BULLISH" if sma_10 > sma_20 else "BEARISH" if sma_10 < sma_20 else "NEUTRAL"
-        
-        # ===== SINGLE CANDLE PATTERNS =====
-        
-        # Hammer (Bullish reversal - only valid in downtrend)
-        if is_hammer(o[-1], h[-1], l[-1], c[-1]):
-            patterns.append(("HAMMER", "BULLISH_SIGNAL", 75))
-            pattern_direction = "BULLISH"
-            if trend != "BEARISH":  # Only trust hammer in downtrend or early recovery
-                current_pattern = "HAMMER"
-                confidence = 60
-                signal = "BUY_CALL"
-        
-        # Inverted Hammer (Bearish reversal - only valid in uptrend)
-        elif is_inverted_hammer(o[-1], h[-1], l[-1], c[-1]):
-            patterns.append(("INVERTED_HAMMER", "BEARISH_SIGNAL", 70))
-            pattern_direction = "BEARISH"
-            if trend != "BULLISH":  # Only trust in uptrend or early reversal
-                current_pattern = "INVERTED_HAMMER"
-                confidence = 60
-                signal = "BUY_PUT"
-        
-        # Doji (Indecision)
-        elif is_doji(o[-1], h[-1], l[-1], c[-1]):
-            patterns.append(("DOJI", "NEUTRAL", 60))
-            current_pattern = "DOJI"
-            confidence = 50
-            signal = "WAIT"
-        
-        # Spinning Top (Indecision)
-        elif is_spinning_top(o[-1], h[-1], l[-1], c[-1]):
-            patterns.append(("SPINNING_TOP", "NEUTRAL", 50))
-            current_pattern = "SPINNING_TOP"
-            confidence = 45
-            signal = "WAIT"
-        
-        # Marubozu (Strong bullish/bearish) - ONLY IN TREND DIRECTION
-        elif is_marubozu_bullish(o[-1], h[-1], l[-1], c[-1]):
-            patterns.append(("MARUBOZU_BULLISH", "BULLISH_SIGNAL", 85))
-            pattern_direction = "BULLISH"
-            if trend == "BULLISH":  # Confirm with trend
-                current_pattern = "MARUBOZU_BULLISH"
-                confidence = 85
-                signal = "BUY_CALL"
-            else:
-                current_pattern = "MARUBOZU_BULLISH"
-                confidence = 50
-                signal = "WAIT"
-        
-        elif is_marubozu_bearish(o[-1], h[-1], l[-1], c[-1]):
-            patterns.append(("MARUBOZU_BEARISH", "BEARISH_SIGNAL", 85))
-            pattern_direction = "BEARISH"
-            if trend == "BEARISH":  # Confirm with trend
-                current_pattern = "MARUBOZU_BEARISH"
-                confidence = 85
-                signal = "BUY_PUT"
-            else:
-                current_pattern = "MARUBOZU_BEARISH"
-                confidence = 50
-                signal = "WAIT"
-        
-        # ===== TWO CANDLE PATTERNS =====
-        
-        if len(data) >= 2:
-            # Engulfing Pattern (Strong reversal)
-            engulf_result = is_engulfing(o[-2], c[-2], o[-1], h[-1], l[-1], c[-1])
-            if engulf_result:
-                pattern_name, direction, conf = engulf_result
-                patterns.append((pattern_name, direction, conf))
-                if not current_pattern:
-                    # Bullish engulfing only valid if price below SMA or in recovery
-                    if direction == "BULLISH" and current_price > sma_20:
-                        current_pattern = pattern_name
-                        confidence = conf
-                        signal = "BUY_CALL"
-                    # Bearish engulfing only valid if price above SMA or in decline
-                    elif direction == "BEARISH" and current_price < sma_20:
-                        current_pattern = pattern_name
-                        confidence = conf
-                        signal = "BUY_PUT"
-            
-            # Harami Pattern (Reversal)
-            harami_result = is_harami(o[-2], c[-2], o[-1], h[-1], l[-1], c[-1])
-            if harami_result:
-                pattern_name, direction, conf = harami_result
-                patterns.append((pattern_name, direction, conf))
-        
-        # ===== THREE CANDLE PATTERNS =====
-        
-        if len(data) >= 3:
-            # Morning Star (Bullish reversal - at bottoms)
-            if is_morning_star(o, h, l, c):
-                patterns.append(("MORNING_STAR", "BULLISH", 80))
-                if not current_pattern and current_price > sma_20:
-                    current_pattern = "MORNING_STAR"
-                    confidence = 80
-                    signal = "BUY_CALL"
-            
-            # Evening Star (Bearish reversal - at tops)
-            elif is_evening_star(o, h, l, c):
-                patterns.append(("EVENING_STAR", "BEARISH", 80))
-                if not current_pattern and current_price < sma_20:
-                    current_pattern = "EVENING_STAR"
-                    confidence = 80
-                    signal = "BUY_PUT"
-        
-        # ===== TREND PATTERNS =====
-        
-        if len(data) >= 5:
-            # Higher Highs & Higher Lows (Uptrend)
-            if is_higher_highs_lows(h, l):
-                patterns.append(("HIGHER_HIGHS_LOWS", "BULLISH", 70))
-                if not current_pattern:
-                    current_pattern = "HIGHER_HIGHS_LOWS"
-                    confidence = 75
-                    signal = "BUY_CALL"
-            
-            # Lower Highs & Lower Lows (Downtrend)
-            elif is_lower_highs_lows(h, l):
-                patterns.append(("LOWER_HIGHS_LOWS", "BEARISH", 70))
-                if not current_pattern:
-                    current_pattern = "LOWER_HIGHS_LOWS"
-                    confidence = 75
-                    signal = "BUY_PUT"
-        
-        # If still no clear signal, use trend as fallback
-        if signal == "NEUTRAL" and not current_pattern:
-            if trend == "BULLISH":
-                current_pattern = "TREND_FOLLOWING"
-                confidence = 65
-                signal = "BUY_CALL"
-            elif trend == "BEARISH":
-                current_pattern = "TREND_FOLLOWING"
-                confidence = 65
-                signal = "BUY_PUT"
-            else:
-                current_pattern = "NO_PATTERN"
-                confidence = 0
-                signal = "WAIT"
-        
-        return {
-            "patterns": patterns,
-            "current_pattern": current_pattern or "NO_PATTERN",
-            "confidence": confidence,
-            "signal": signal,
-            "trend": trend,
-            "current_close": float(c[-1]),
-            "current_high": float(h[-1]),
-            "current_low": float(l[-1])
-        }
-    
-    except Exception as e:
-        return {
-            "patterns": [],
-            "current_pattern": "ERROR",
-            "confidence": 0,
-            "signal": "HOLD",
-            "trend": "UNKNOWN",
-            "error": str(e)
-        }
+        required = ["Open", "High", "Low", close_col]
+        if data is None or len(data) < 3 or any(column not in data for column in required):
+            return {"patterns": [], "current_pattern": "INSUFFICIENT_DATA", "confidence": 0,
+                    "signal": "WAIT", "trend_context": "UNKNOWN", "strength_is_probability": False}
+
+        clean = data[required].apply(pd.to_numeric, errors="coerce")
+        clean = clean.replace([np.inf, -np.inf], np.nan).dropna()
+        if len(clean) < 3:
+            return {"patterns": [], "current_pattern": "INVALID_OHLC", "confidence": 0,
+                    "signal": "WAIT", "trend_context": "UNKNOWN", "strength_is_probability": False}
+        o, h, l, c = (clean[name].to_numpy(dtype=float) for name in ("Open", "High", "Low", close_col))
+        if np.any(h < np.maximum(o, c)) or np.any(l > np.minimum(o, c)) or np.any(h < l):
+            return {"patterns": [], "current_pattern": "INVALID_OHLC", "confidence": 0,
+                    "signal": "WAIT", "trend_context": "UNKNOWN", "strength_is_probability": False}
+
+        # Establish reversal context from candles before the latest candle.
+        context = c[-min(6, len(c)):-1]
+        trend = "BULLISH" if context[-1] > context[0] else "BEARISH" if context[-1] < context[0] else "NEUTRAL"
+        op, hi, lo, cl = o[-1], h[-1], l[-1], c[-1]
+        body, span = abs(cl - op), hi - lo
+        upper, lower = hi - max(op, cl), min(op, cl) - lo
+        candidates = []
+
+        def add(name, direction, strength, explanation):
+            candidates.append({"name": name, "direction": direction, "strength": strength,
+                               "explanation": explanation})
+
+        if span > 0 and body <= span * 0.08:
+            add("DOJI", "NEUTRAL", 45, "open and close are nearly equal; wait for direction")
+        elif span > 0 and body <= span * 0.30 and upper >= body and lower >= body:
+            add("SPINNING_TOP", "NEUTRAL", 40, "small real body with wicks on both sides")
+
+        if body > 0 and span > 0:
+            if lower >= 2 * body and upper <= 0.50 * body:
+                if trend == "BEARISH" and cl >= op:
+                    add("HAMMER", "BULLISH", 72, "lower-wick rejection after a short-term decline")
+                elif trend == "BULLISH":
+                    add("HANGING_MAN", "BEARISH", 65, "lower-wick candle after a rise; confirmation needed")
+            if upper >= 2 * body and lower <= 0.50 * body:
+                if trend == "BEARISH" and cl >= op:
+                    add("INVERTED_HAMMER", "BULLISH", 65, "upper-wick rejection after a decline; confirmation needed")
+                elif trend == "BULLISH" and cl <= op:
+                    add("SHOOTING_STAR", "BEARISH", 72, "upper-wick rejection after a short-term rise")
+
+        if is_marubozu_bullish(op, hi, lo, cl) and trend == "BULLISH":
+            add("BULLISH_MARUBOZU", "BULLISH", 72, "strong bullish body with minimal wicks")
+        elif is_marubozu_bearish(op, hi, lo, cl) and trend == "BEARISH":
+            add("BEARISH_MARUBOZU", "BEARISH", 72, "strong bearish body with minimal wicks")
+
+        engulf = is_engulfing(o[-2], c[-2], op, hi, lo, cl)
+        if engulf:
+            name, direction, strength = engulf
+            reversal_context = (direction == "BULLISH" and trend == "BEARISH") or (direction == "BEARISH" and trend == "BULLISH")
+            add(name, direction if reversal_context else "NEUTRAL", strength if reversal_context else 50,
+                "latest real body engulfs the prior body" + (" after a countertrend move" if reversal_context else "; prior trend does not confirm reversal"))
+        harami = is_harami(o[-2], c[-2], op, hi, lo, cl)
+        if harami:
+            name, direction, strength = harami
+            reversal_context = (direction == "BULLISH" and trend == "BEARISH") or (direction == "BEARISH" and trend == "BULLISH")
+            add(name, direction if reversal_context else "NEUTRAL", strength if reversal_context else 45,
+                "latest real body is inside the prior body" + (" after a countertrend move" if reversal_context else "; prior trend does not confirm reversal"))
+        if is_morning_star(o, h, l, c) and trend == "BEARISH":
+            add("MORNING_STAR", "BULLISH", 78, "three-candle reversal after a decline")
+        if is_evening_star(o, h, l, c) and trend == "BULLISH":
+            add("EVENING_STAR", "BEARISH", 78, "three-candle reversal after a rise")
+
+        directional = [item for item in candidates if item["direction"] in {"BULLISH", "BEARISH"}]
+        if directional:
+            strongest = max(directional, key=lambda item: item["strength"])
+            signal = "BUY_CALL" if strongest["direction"] == "BULLISH" else "BUY_PUT"
+            name, strength = strongest["name"], strongest["strength"]
+        elif candidates:
+            strongest = max(candidates, key=lambda item: item["strength"])
+            signal, name, strength = "WAIT", strongest["name"], strongest["strength"]
+        else:
+            signal, name, strength = "WAIT", "NO_PATTERN", 0
+
+        return {"patterns": candidates, "current_pattern": name, "confidence": strength,
+                "signal": signal, "trend": trend, "trend_context": trend,
+                "current_close": float(cl), "current_high": float(hi), "current_low": float(lo),
+                "as_of": str(clean.index[-1]), "strength_is_probability": False}
+    except Exception as exc:
+        return {"patterns": [], "current_pattern": "ERROR", "confidence": 0, "signal": "WAIT",
+                "trend": "UNKNOWN", "trend_context": "UNKNOWN", "strength_is_probability": False,
+                "error": str(exc)}
 
 # ===== SINGLE CANDLE DETECTORS =====
 

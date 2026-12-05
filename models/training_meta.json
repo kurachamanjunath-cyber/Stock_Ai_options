@@ -1,75 +1,155 @@
 {
-  "trained_at": "2026-12-03T03:40:49.907481",
-  "live_data_integrated": false,
+  "trained_at": "2026-12-05T18:45:08.072734+05:30",
+  "training_window_sessions": "all_available",
+  "training_scope": "all_available",
+  "model_feature_version": 2,
+  "target_definition": "next candle closes up versus down",
+  "baseline_definition": "best chronological majority-rate or 60/40 previous-candle momentum baseline",
+  "data_source": "Upstox V3",
   "indexes": {
     "NIFTY": {
       "daily": {
-        "status": "SUCCESS",
-        "artifact": "models/NIFTY_daily_ensemble.joblib",
-        "rows": 494,
-        "accuracy": 56.87,
-        "probability_up": 52.79
+        "status": "NO_VALIDATED_EDGE",
+        "rows": 6664,
+        "accuracy": 53.88,
+        "baseline_accuracy": 54.33,
+        "brier": 0.2491,
+        "baseline_brier": 0.2494,
+        "training_sessions": 6664,
+        "training_start": "2000-01-03 00:00:00+05:30",
+        "training_end": "2026-12-04 00:00:00+05:30",
+        "training_window_sessions": "all_available",
+        "training_start_requested": "2000-01-01",
+        "accuracy_edge": -0.45,
+        "brier_gain": 0.0003
       },
       "1h": {
-        "status": "SUCCESS",
-        "artifact": "models/NIFTY_1h_ensemble.joblib",
-        "rows": 420,
-        "accuracy": 56.05,
-        "probability_up": 37.83
+        "status": "NO_VALIDATED_EDGE",
+        "rows": 8510,
+        "accuracy": 51.14,
+        "baseline_accuracy": 51.01,
+        "brier": 0.2514,
+        "baseline_brier": 0.2502,
+        "training_sessions": 1221,
+        "training_start": "2022-01-03 09:15:00+05:30",
+        "training_end": "2026-12-04 15:15:00+05:30",
+        "training_window_sessions": "all_available",
+        "training_start_requested": "2022-01-01",
+        "accuracy_edge": 0.13,
+        "brier_gain": -0.0012
       },
       "15m": {
-        "status": "SUCCESS",
-        "artifact": "models/NIFTY_15m_ensemble.joblib",
-        "rows": 1499,
-        "accuracy": 59.42,
-        "probability_up": 41.67
+        "status": "NO_VALIDATED_EDGE",
+        "rows": 30479,
+        "accuracy": 51.16,
+        "baseline_accuracy": 50.55,
+        "brier": 0.2501,
+        "baseline_brier": 0.2501,
+        "training_sessions": 1221,
+        "training_start": "2022-01-03 09:15:00+05:30",
+        "training_end": "2026-12-04 15:15:00+05:30",
+        "training_window_sessions": "all_available",
+        "training_start_requested": "2022-01-01",
+        "accuracy_edge": 0.61,
+        "brier_gain": 0.0
       }
     },
     "BANKNIFTY": {
       "daily": {
-        "status": "SUCCESS",
-        "artifact": "models/BANKNIFTY_daily_ensemble.joblib",
-        "rows": 493,
-        "accuracy": 58.22,
-        "probability_up": 49.3
+        "status": "NO_VALIDATED_EDGE",
+        "rows": 6650,
+        "accuracy": 51.18,
+        "baseline_accuracy": 52.71,
+        "brier": 0.2518,
+        "baseline_brier": 0.2493,
+        "training_sessions": 6650,
+        "training_start": "2000-01-03 00:00:00+05:30",
+        "training_end": "2026-12-04 00:00:00+05:30",
+        "training_window_sessions": "all_available",
+        "training_start_requested": "2000-01-01",
+        "accuracy_edge": -1.53,
+        "brier_gain": -0.0025
       },
       "1h": {
-        "status": "SUCCESS",
-        "artifact": "models/BANKNIFTY_1h_ensemble.joblib",
-        "rows": 420,
-        "accuracy": 59.51,
-        "probability_up": 37.5
+        "status": "NO_VALIDATED_EDGE",
+        "rows": 8510,
+        "accuracy": 50.69,
+        "baseline_accuracy": 50.54,
+        "brier": 0.2508,
+        "baseline_brier": 0.25,
+        "training_sessions": 1221,
+        "training_start": "2022-01-03 09:15:00+05:30",
+        "training_end": "2026-12-04 15:15:00+05:30",
+        "training_window_sessions": "all_available",
+        "training_start_requested": "2022-01-01",
+        "accuracy_edge": 0.15,
+        "brier_gain": -0.0008
       },
       "15m": {
-        "status": "SUCCESS",
-        "artifact": "models/BANKNIFTY_15m_ensemble.joblib",
-        "rows": 1499,
-        "accuracy": 61.38,
-        "probability_up": 39.1
+        "status": "NO_VALIDATED_EDGE",
+        "rows": 30472,
+        "accuracy": 50.58,
+        "baseline_accuracy": 49.79,
+        "brier": 0.2508,
+        "baseline_brier": 0.2501,
+        "training_sessions": 1221,
+        "training_start": "2022-01-03 09:15:00+05:30",
+        "training_end": "2026-12-04 15:15:00+05:30",
+        "training_window_sessions": "all_available",
+        "training_start_requested": "2022-01-01",
+        "accuracy_edge": 0.79,
+        "brier_gain": -0.0007
       }
     },
     "SENSEX": {
       "daily": {
-        "status": "SUCCESS",
-        "artifact": "models/SENSEX_daily_ensemble.joblib",
-        "rows": 493,
-        "accuracy": 65.2,
-        "probability_up": 46.1
+        "status": "NO_VALIDATED_EDGE",
+        "rows": 6664,
+        "accuracy": 52.12,
+        "baseline_accuracy": 53.01,
+        "brier": 0.2492,
+        "baseline_brier": 0.25,
+        "training_sessions": 6664,
+        "training_start": "2000-01-03 00:00:00+05:30",
+        "training_end": "2026-12-04 00:00:00+05:30",
+        "training_window_sessions": "all_available",
+        "training_start_requested": "2000-01-01",
+        "accuracy_edge": -0.89,
+        "brier_gain": 0.0008
       },
       "1h": {
-        "status": "SUCCESS",
-        "artifact": "models/SENSEX_1h_ensemble.joblib",
-        "rows": 420,
-        "accuracy": 50.42,
-        "probability_up": 39.05
+        "status": "NO_VALIDATED_EDGE",
+        "rows": 8511,
+        "accuracy": 51.51,
+        "baseline_accuracy": 51.02,
+        "brier": 0.25,
+        "baseline_brier": 0.2502,
+        "probability_up": 53.55,
+        "training_sessions": 1222,
+        "training_start": "2022-01-03 09:15:00+05:30",
+        "training_end": "2026-12-04 15:15:00+05:30",
+        "training_window_sessions": "all_available",
+        "training_start_requested": "2022-01-01",
+        "accuracy_edge": 0.49,
+        "brier_gain": 0.0002
       },
       "15m": {
-        "status": "SUCCESS",
-        "artifact": "models/SENSEX_15m_ensemble.joblib",
-        "rows": 1499,
-        "accuracy": 58.06,
-        "probability_up": 40.56
+        "status": "NO_VALIDATED_EDGE",
+        "rows": 30477,
+        "accuracy": 50.48,
+        "baseline_accuracy": 49.97,
+        "brier": 0.2505,
+        "baseline_brier": 0.2502,
+        "training_sessions": 1222,
+        "training_start": "2022-01-03 09:15:00+05:30",
+        "training_end": "2026-12-04 15:15:00+05:30",
+        "training_window_sessions": "all_available",
+        "training_start_requested": "2022-01-01",
+        "accuracy_edge": 0.51,
+        "brier_gain": -0.0003
       }
     }
-  }
+  },
+  "minimum_accuracy_edge": 0.01,
+  "minimum_brier_gain": 0.005
 }

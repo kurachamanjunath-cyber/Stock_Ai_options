@@ -1,10 +1,7 @@
 """Live NSE data fetching for Indian indices."""
-import requests
 import pandas as pd
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Dict, Optional
-import time
-import json
 
 try:
     from .upstox_integration import (
@@ -19,50 +16,11 @@ except Exception:
 
 
 class NSELiveData:
-    """Fetch live NSE index data."""
-
-    BASE_URL = "https://www.nseindia.com/api"
-    HEADERS = {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36',
-        'Accept': 'application/json, text/plain, */*',
-        'Accept-Language': 'en-US,en;q=0.9',
-        'Referer': 'https://www.nseindia.com/',
-    }
-
-    INDEX_MAPPING = {
-        "NIFTY": "NIFTY 50",
-        "SENSEX": "SENSEX",
-        "BANKNIFTY": "NIFTY BANK",
-        "FINNIFTY": "NIFTY FIN SERVICE",
-        "MIDCPNIFTY": "NIFTY MID SELECT",
-        "NIFTYNEXT50": "NIFTY NEXT 50",
-        "INDIAVIX": "INDIA VIX",
-        "NIFTYIT": "NIFTY IT",
-        "NIFTYAUTO": "NIFTY AUTO",
-        "NIFTYPHARMA": "NIFTY PHARMA",
-        "NIFTYMETAL": "NIFTY METAL",
-        "NIFTYPSUBANK": "NIFTY PSU BANK",
-        "NIFTYREALTY": "NIFTY REALTY",
-        "NIFTYFMCG": "NIFTY FMCG",
-        "NIFTYENERGY": "NIFTY ENERGY",
-    }
+    """Provide live index data exclusively through Upstox V3."""
 
     def __init__(self):
-        self.session = requests.Session()
-        self.session.headers.update(self.HEADERS)
         self._cache = {}
         self._cache_time = {}
-        # Initialize session with NSE
-        self._init_session()
-
-    def _init_session(self):
-        """Initialize session with NSE website."""
-        try:
-            # Visit main page to set cookies
-            self.session.get("https://www.nseindia.com", timeout=10)
-            time.sleep(1)  # Rate limiting
-        except Exception as e:
-            print(f"NSE session init failed: {e}")
 
     def get_live_index_quote(self, index_symbol: str) -> Optional[Dict]:
         """
@@ -90,38 +48,12 @@ class NSELiveData:
             print(f"Upstox V3 quote unavailable for {index_symbol}: {exc}")
         return None
 
-    def _parse_index_data(self, data: Dict) -> Optional[Dict]:
-        """Parse NSE API response."""
-        try:
-            price = data.get("lastPrice", data.get("last", 0))
-            change = data.get("change", data.get("variation", 0))
-            change_percent = data.get("pChange", data.get("percentChange", 0))
-            open_price = data.get("openPrice", data.get("open", 0))
-            high = data.get("dayHigh", data.get("high", 0))
-            low = data.get("dayLow", data.get("low", 0))
-            volume = data.get("totalTradedVolume", data.get("volume", 0))
-
-            return {
-                "symbol": data.get("indexName", data.get("index", "")),
-                "price": float(price),
-                "change": float(change),
-                "change_percent": float(change_percent),
-                "open": float(open_price),
-                "high": float(high),
-                "low": float(low),
-                "volume": int(float(volume or 0)),
-                "timestamp": datetime.now(),
-                "source": "NSE Live"
-            }
-        except Exception as e:
-            return None
-
-    def get_index_history(self, index_symbol: str) -> Optional[pd.DataFrame]:
+    def get_index_history(self, index_symbol: str, interval: str = "1m", days: int = 5) -> Optional[pd.DataFrame]:
         """Get Upstox V3 candle history for an index."""
         if not get_upstox_index_history:
             return None
         try:
-            history = get_upstox_index_history(index_symbol, interval="1m", days=5)
+            history = get_upstox_index_history(index_symbol, interval=interval, days=days)
             if history is not None and not history.empty:
                 history.attrs["source"] = "Upstox V3 historical candles"
                 return history
@@ -163,7 +95,7 @@ def get_live_nse_quote(index_symbol: str) -> Optional[Dict]:
     """
     return nse_client.get_live_index_quote(index_symbol)
 
-def get_nse_index_history(index_symbol: str) -> Optional[pd.DataFrame]:
+def get_nse_index_history(index_symbol: str, interval: str = "1m", days: int = 5) -> Optional[pd.DataFrame]:
     """
     Get NSE index history points from nseindia.com.
 
@@ -173,7 +105,7 @@ def get_nse_index_history(index_symbol: str) -> Optional[pd.DataFrame]:
     Returns:
         DataFrame with OHLCV data or None
     """
-    return nse_client.get_index_history(index_symbol)
+    return nse_client.get_index_history(index_symbol, interval=interval, days=days)
 
 def get_nse_option_chain(index_symbol: str, expiry_date: Optional[str] = None) -> Dict:
     """Get a validated NSE index option chain for a supported index symbol."""

@@ -26,3 +26,7 @@ coverage.xml
 .env
 .env.*
 !.env.example
+models/option_learning.sqlite3*
+models/market_news_learning.sqlite3*
+models/news_context_*.joblib
+models/option_ai/
