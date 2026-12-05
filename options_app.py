@@ -943,7 +943,7 @@ def render_confirmation_reasons(analysis, stream_result, symbol):
 @st.fragment(run_every="2s")
 def render_price_chart(symbol, analysis):
     frames = dict(analysis.get("frames", {}))
-    labels = {"1m": "1 min", "5m": "5 min", "15m": "15 min", "1h": "1 hour", "daily": "1 day"}
+    labels = {"1m": "1m", "5m": "5m", "15m": "15m", "1h": "1h", "daily": "1D"}
     selected = st.radio(
         "Chart timeframe", list(labels), format_func=lambda value: labels[value],
         horizontal=True, label_visibility="collapsed", key=f"chart_tf_{symbol}",
@@ -1369,29 +1369,27 @@ h1, h2, h3, h4 {{ color:{text_fg} !important; letter-spacing:-.025em; }}
   [data-testid="stSelectbox"] {{ width:100%; }}
   [data-testid="stSelectbox"] label, [data-testid="stSelectbox"] [data-baseweb="select"] {{ font-size:1rem !important; }}
   [data-testid="stSelectbox"] [data-baseweb="select"] > div {{ min-height:46px; }}
-  [data-testid="stHorizontalBlock"] {{ flex-wrap:wrap; }}
-  [data-testid="stHorizontalBlock"] [data-testid="column"] {{ width:50% !important; flex:1 1 50% !important; min-width:50% !important; }}
+  div[data-testid="stHorizontalBlock"] {{ display:flex !important; flex-wrap:wrap !important; }}
+  div[data-testid="stHorizontalBlock"] > div[data-testid="stColumn"] {{ width:calc(50% - .5rem) !important; max-width:calc(50% - .5rem) !important; flex:1 1 calc(50% - .5rem) !important; min-width:calc(50% - .5rem) !important; }}
   [class*="st-key-market-index-cards"] [data-testid="stHorizontalBlock"] {{
     display:flex !important; flex-wrap:nowrap !important; overflow-x:auto !important; overflow-y:hidden !important;
     gap:.55rem; padding:0 .05rem .55rem; -webkit-overflow-scrolling:touch; overscroll-behavior-x:contain;
     scroll-snap-type:x mandatory; touch-action:pan-x;
   }}
-  [class*="st-key-market-index-cards"] [data-testid="stColumn"] {{
+  [class*="st-key-market-index-cards"] div[data-testid="stHorizontalBlock"] > div[data-testid="stColumn"] {{
     width:clamp(138px, 39vw, 205px) !important; min-width:clamp(138px, 39vw, 205px) !important;
     max-width:clamp(138px, 39vw, 205px) !important; flex:0 0 clamp(138px, 39vw, 205px) !important;
   }}
   [class*="st-key-market-index-cards"] button {{ min-height:120px; padding:12px; }}
   [class*="st-key-market-index-cards"] [data-testid="stHorizontalBlock"]::-webkit-scrollbar {{ height:3px; }}
   [class*="st-key-market-index-cards"] [data-testid="stHorizontalBlock"]::-webkit-scrollbar-thumb {{ background:{border_color}; border-radius:99px; }}
-  [class*="st-key-chart-and-ai-panel"] [data-testid="stHorizontalBlock"] [data-testid="column"] {{ width:100% !important; flex:1 1 100% !important; min-width:100% !important; }}
+  [class*="st-key-chart-and-ai-panel"] [data-testid="stHorizontalBlock"] [data-testid="stColumn"] {{ width:100% !important; flex:1 1 100% !important; min-width:100% !important; }}
   [data-testid="stMetric"] {{ padding:10px 11px; }}
   [data-testid="stMetricValue"] {{ font-size:clamp(1.1rem, 5vw, 1.35rem); white-space:normal; overflow-wrap:anywhere; line-height:1.2; }}
-  [data-testid="stRadio"] [role="radiogroup"] {{ flex-wrap:wrap; gap:.25rem .5rem; }}
-  [data-testid="stRadio"] label {{ white-space:normal; }}
+  [data-testid="stRadio"] [role="radiogroup"] {{ flex-wrap:nowrap !important; gap:.2rem; overflow-x:auto; overflow-y:hidden; justify-content:flex-start; -webkit-overflow-scrolling:touch; scrollbar-width:none; }}
+  [data-testid="stRadio"] [role="radiogroup"]::-webkit-scrollbar {{ display:none; }}
+  [data-testid="stRadio"] label {{ white-space:nowrap; flex:0 0 auto; }}
   [data-testid="stDataFrame"] {{ max-width:100%; overflow-x:auto; }}
-}}
-@media (max-width: 430px) {{
-  [data-testid="stHorizontalBlock"] [data-testid="column"] {{ width:100% !important; flex:1 1 100% !important; min-width:100% !important; }}
 }}
 </style>
 """, unsafe_allow_html=True)
